@@ -690,3 +690,32 @@ describe("Vault.updateNote group commit (stubbed manipulator)", () => {
         for (const i of [0, 1, 2, 3]) assert.equal(once(textOf("notes/a.md"), `+e${i}`), 1, textOf("notes/a.md"));
     });
 });
+
+describe("Vault refuses a backslash in note paths before touching CouchDB (#76, stubbed manipulator)", () => {
+    const REFUSED = /use '\/' to separate folders \(backslashes are not allowed\)/;
+    it("every read and write entry point, including updateNote's group path and resolveConflict", async () => {
+        const { vault, calls, seed, textOf } = stubVault();
+        seed("MCP/a.md", "a");
+        const attempts: Array<[string, () => Promise<unknown>]> = [
+            ["readNote", () => vault.readNote("MCP\\a.md")],
+            ["readNoteRevision", () => vault.readNoteRevision("MCP\\a.md")],
+            ["getMetadata", () => vault.getMetadata("MCP\\a.md")],
+            ["getConflict", () => vault.getConflict("MCP\\a.md")],
+            ["writeNote upsert", () => vault.writeNote("MCP\\x.md", "x")],
+            ["writeNote create", () => vault.writeNote("MCP\\x.md", "x", { mode: "create" })],
+            ["writeNote update", () => vault.writeNote("MCP\\a.md", "x", { mode: "update" })],
+            ["updateNote", () => vault.updateNote("MCP\\a.md", (t) => t + "!")],
+            ["resolveConflict keep", () => vault.resolveConflict("MCP\\a.md", ["1-x"], { keep: "1-x" })],
+            ["resolveConflict content", () => vault.resolveConflict("MCP\\a.md", ["1-x"], { content: "merged" })],
+            ["deleteNote", () => vault.deleteNote("MCP\\a.md")],
+            ["moveNote to", () => vault.moveNote("MCP/a.md", "MCP\\b.md")],
+            ["moveNote from", () => vault.moveNote("MCP\\a.md", "MCP/b.md")],
+        ];
+        for (const [name, run] of attempts) await assert.rejects(run, REFUSED, name);
+        // A burst of queued edits: every member refused, none of them grouped into a write.
+        const burst = await Promise.allSettled(Array.from({ length: 5 }, (_, i) => vault.updateNote("MCP\\a.md", (t) => t + i)));
+        assert.deepEqual(burst.map((r) => r.status), Array(5).fill("rejected"));
+        assert.deepEqual(calls, [], "CouchDB was never called");
+        assert.equal(textOf("MCP/a.md"), "a");
+    });
+});

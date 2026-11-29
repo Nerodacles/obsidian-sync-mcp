@@ -635,6 +635,7 @@ export function registerTools(
             format: z.enum(["text", "json"]).optional().describe("'text' (default) or 'json' for scripts."),
         }),
         execute: async ({ where, select, sort, limit, cursor, folder, tag, format }) => {
+            if (folder?.includes("\\")) return BACKSLASH_FOLDER_MESSAGE;
             const sync = syncBeforeSearch ? await syncBeforeSearch() : { unreadable: 0 };
             let res;
             try {
@@ -1129,6 +1130,7 @@ export function registerTools(
         }),
         execute: async ({ folder }) => {
             if (!vault.listConflicts) return CONFLICTS_NEED_COUCHDB_MESSAGE;
+            if (folder?.includes("\\")) return BACKSLASH_FOLDER_MESSAGE;
             const { conflicts, unreadable } = await vault.listConflicts(folder);
             const scope = folder ? ` in ${folder.replace(/\/+$/, "")}/` : "";
             const unreadableLine = unreadable ? `\n${unreadable} conflicted document${unreadable === 1 ? "" : "s"} could not be read (path not decryptable) and ${unreadable === 1 ? "is" : "are"} not listed.` : "";
