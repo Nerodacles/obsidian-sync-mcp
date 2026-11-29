@@ -1,7 +1,7 @@
 // Unit tests for the example plugin examples/new-item.mjs.
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -297,6 +297,36 @@ describe("new_item plugin: loaded by the server", () => {
         assert.match(text, /^---\nid: moo-001\ntitle: "Rotate the backup key"\ncreated: \d{4}-\d{2}-\d{2}\nstate: new\nowner: "ops"\n---\n\n# moo-001 Rotate the backup key\n\nDetails\.\n$/);
         assert.match(await call({ title: "Second" }), /^Created moo-002:/);
         assert.equal(docs.docs.get("plugin:new-item.mjs:counter")!.value, 2);
+    });
+
+    it("loaded by name from a ConfigMap-style volume, ctx.store keeps the id plugin:new-item.mjs:counter, so a counter saved before PLUGINS carries on", async () => {
+        // What the kubelet writes: ..<timestamp>/ holds the file, ..data links to it, the key links through ..data.
+        const pluginDir = await mkdtemp(join(dir, "cm-"));
+        await mkdir(join(pluginDir, "..2026_11_29_00_00_00.000000001"));
+        await copyFile(new URL("../examples/new-item.mjs", import.meta.url), join(pluginDir, "..2026_11_29_00_00_00.000000001", "new-item.mjs"));
+        await symlink("..2026_11_29_00_00_00.000000001", join(pluginDir, "..data"));
+        await symlink("..data/new-item.mjs", join(pluginDir, "new-item.mjs"));
+        const vault = new LocalVault(await mkdtemp(join(dir, "v-")));
+        const tools: any[] = [];
+        const server = { addTool: (t: any) => { tools.push(t); } };
+        const toolNames = trackToolNames(server);
+        const searchIndex = new SearchIndex();
+        const writeFolders = parseWriteFolders("ToDo:create+update");
+        registerTools(server as any, vault, searchIndex, "Work Vault", false, writeFolders, undefined, new MemoryOpStore());
+        // The counter as the previous loader (PLUGIN_DIR, ids by file name) left it: 41 numbers reserved.
+        const docs = new MemoryDocStore();
+        await docs.putDoc("plugin:new-item.mjs:counter", 41, null);
+        const log = console.log;
+        console.log = () => {};
+        try {
+            assert.deepEqual(await loadPlugins(pluginDir, { kind: "names", names: ["new-item"] }, { server, toolNames, vault, searchIndex, vaultName: "Work Vault", readOnly: false, writeFolders, store: docs }), ["new-item"]);
+        } finally {
+            console.log = log;
+        }
+        const tool = tools.find((t) => t.name === "new_item");
+        assert.match(await tool.execute(tool.parameters.parse({ title: "After the loader change" }), {}), /^Created moo-042: ToDo\/items\/moo-042\.md/);
+        assert.deepEqual([...docs.docs.keys()], ["plugin:new-item.mjs:counter"], "no second counter under another id");
+        assert.equal(docs.docs.get("plugin:new-item.mjs:counter")!.value, 42);
     });
 
     it("op_id comes from the server's wrapper: the same op_id returns the first answer and creates nothing", async () => {
