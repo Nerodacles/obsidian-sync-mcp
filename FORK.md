@@ -1,12 +1,12 @@
 # This fork
 
-`main` of this fork is upstream [es617/obsidian-sync-mcp](https://github.com/es617/obsidian-sync-mcp) main at `4eaaa87` (v0.14.0 `cf33b30` plus #76, #77, #79 and #80, brought in with a merge commit) plus the features below, each merged from its own branch with a merge commit, so each one can be rebased or dropped on its own when upstream moves. Everything not listed here is upstream's.
+`main` of this fork is upstream [es617/obsidian-sync-mcp](https://github.com/es617/obsidian-sync-mcp) main at `af88aa0` (v0.14.0 `cf33b30` plus #76, #77, #79, #80 and #73, brought in with merge commits) plus the features below, each merged from its own branch with a merge commit, so each one can be rebased or dropped on its own when upstream moves. Everything not listed here is upstream's.
 
 ## Features in main
 
 | Feature | Branch merged | Upstream status |
 | --- | --- | --- |
-| Group commit: edits queued on one server for the same note are written together, so a busy note costs fewer revision rounds | `group-commit-pr-v014` | PR #73, open |
+| Group commit: edits queued on one server for the same note are written together, so a busy note costs fewer revision rounds | none: upstream's code since `af88aa0`, no longer a fork feature | upstream (#73) |
 | Plugin API (`PLUGIN_DIR`), `ctx.store`, `PluginWriteError.code`, `writes: true` tools, example plugin `examples/new-item.mjs` | `plugin-store-v014` | issue #72 (plugins); the maintainer's design there differs, a rework is expected |
 | `write_note` `create_only`, checked by CouchDB across instances | `plugin-store-v014` | not proposed yet |
 | `op_id`: retried writes apply once (`OPS_DATABASE`) | `plugin-store-v014` | not proposed yet |
