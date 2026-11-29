@@ -19,8 +19,9 @@ import { redactCredentials, describeError, describeLogMessage } from "./redact.j
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
 import { CouchDocStore } from "./plugin-store.js";
-import { loadPlugins, trackToolNames } from "./plugins.js";
 import { CouchOpStore } from "./op-store.js";
+import { dataDirectories } from "./data-dir.js";
+import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
 
 // Suppress livesync-commonlib logs that expose vault file paths in production.
 // Set LOG_LEVEL=debug to see all library logs during development.
@@ -54,12 +55,18 @@ const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\
 const MCP_ENDPOINT = "/mcp";
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
 const READ_ONLY = process.env.READ_ONLY === "true";
-// Extra tools from this directory (see plugins.ts); off unless set.
-const PLUGIN_DIR = process.env.PLUGIN_DIR?.trim() || undefined;
 // Idempotency records for op_id (see op-store.ts); off unless set.
 const OPS_DATABASE = process.env.OPS_DATABASE?.trim() || undefined;
 const SEARCH_DEFAULT_EXCLUDE = parseSearchExclude(process.env.SEARCH_DEFAULT_EXCLUDE);
 if (SEARCH_DEFAULT_EXCLUDE.length > 0) console.log(`SEARCH_DEFAULT_EXCLUDE: search_notes leaves out ${SEARCH_DEFAULT_EXCLUDE.join(", ")} unless asked.`);
+// Plugins (see plugins.ts): off unless PLUGINS names some, or is `all`.
+let PLUGINS: PluginPolicy;
+try {
+    PLUGINS = parsePluginPolicy(process.env.PLUGINS);
+} catch (err) {
+    console.error((err as Error).message);
+    process.exit(1);
+}
 let WRITE_FOLDERS: WriteScope;
 try {
     WRITE_FOLDERS = parseWriteFolders(process.env.WRITE_FOLDERS);
@@ -185,7 +192,7 @@ if (READ_ONLY) vault = readOnlyVault(vault);
 if (READ_FOLDERS) vault = readScopedVault(vault, READ_FOLDERS);
 
 // --- Per-vault data directory ---
-const baseDataDir = process.env.DATA_DIR ?? join(process.env.HOME ?? process.env.USERPROFILE ?? "/tmp", ".obsidian-mcp");
+const { base: baseDataDir, forPlugins: pluginDataDir } = dataDirectories(process.env);
 const vaultId = createHash("sha256").update(VAULT_NAME).digest("hex").slice(0, 12);
 const dataDir = join(baseDataDir, vaultId);
 
@@ -585,14 +592,24 @@ if (ATTACHMENTS_ENABLED) {
     );
 }
 
-if (PLUGIN_DIR) {
+// Prevent unhandled rejections from crashing the server (e.g. decryption failures
+// in watcher). Installed before plugins load, so a rejection in a plugin's
+// background code during startup is logged rather than ending the process.
+process.on("unhandledRejection", (err) => {
+    console.error(`Unhandled rejection: ${describeError(err, debugLogging)}`);
+});
+
+if (PLUGINS.kind !== "off") {
     try {
+        // No plugins from the /tmp fallback data directory (pluginDirectory refuses it).
+        const pluginDir = pluginDirectory(process.env.PLUGIN_DIR, pluginDataDir);
         // ctx.store shares OPS_DATABASE (and its checks above) with the op_id records.
         const store = opStore ? new CouchDocStore(COUCHDB_URL!, OPS_DATABASE!, COUCHDB_USER, COUCHDB_PASSWORD!) : undefined;
-        const loaded = await loadPlugins(PLUGIN_DIR, { server, toolNames, vault, searchIndex, vaultName: VAULT_NAME, readOnly: READ_ONLY, writeFolders: WRITE_FOLDERS, readFolders: READ_FOLDERS, store });
-        console.log(`Plugins from ${PLUGIN_DIR}: ${loaded.length ? loaded.join(", ") : "none found"}${loaded.length ? (store ? "; ctx.store in " + OPS_DATABASE : "; no ctx.store (needs OPS_DATABASE)") : ""}.`);
+        const loaded = await loadPlugins(pluginDir, PLUGINS, { server, toolNames, vault, searchIndex, vaultName: VAULT_NAME, readOnly: READ_ONLY, writeFolders: WRITE_FOLDERS, readFolders: READ_FOLDERS, vaultPath: VAULT_PATH, store });
+        if (loaded.length === 0) console.log(`Plugins: none found in ${pluginDir}.`);
+        else console.log(`Plugins: ${store ? "ctx.store in " + OPS_DATABASE : "no ctx.store (needs OPS_DATABASE)"}.`);
     } catch (err) {
-        console.error(`PLUGIN_DIR: ${(err as Error).message}`);
+        console.error(`Plugins: ${(err as Error).message}`);
         process.exit(1);
     }
 }
@@ -626,8 +643,3 @@ server.start({
     httpStream: { port: PORT, endpoint: MCP_ENDPOINT, host: process.env.HOST ?? "0.0.0.0" },
 });
 console.log(`obsidian-sync-mcp v${process.env.npm_package_version ?? "unknown"} listening on port ${PORT}`);
-
-// Prevent unhandled rejections from crashing the server (e.g. decryption failures in watcher)
-process.on("unhandledRejection", (err) => {
-    console.error(`Unhandled rejection: ${describeError(err, debugLogging)}`);
-});

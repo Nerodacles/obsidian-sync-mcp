@@ -17,7 +17,7 @@
  * FAIL; the run exits 1 on any FAIL.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CouchDocStore, scopedStore } from "../src/plugin-store.js";
@@ -64,10 +64,15 @@ async function startServer(port: number, env: Record<string, string>, withPlugin
     const dirs = [dataDir];
     const extra: Record<string, string> = {};
     if (withPlugin) {
+        // Laid out as a Kubernetes ConfigMap volume: the key links through ..data to a timestamped directory.
         const pluginDir = await mkdtemp(join(tmpdir(), "new-item-plugins-"));
-        await copyFile(PLUGIN, join(pluginDir, "new-item.mjs"));
+        await mkdir(join(pluginDir, "..2026_11_29_00_00_00.000000001"));
+        await copyFile(PLUGIN, join(pluginDir, "..2026_11_29_00_00_00.000000001", "new-item.mjs"));
+        await symlink("..2026_11_29_00_00_00.000000001", join(pluginDir, "..data"));
+        await symlink("..data/new-item.mjs", join(pluginDir, "new-item.mjs"));
         dirs.push(pluginDir);
         extra.PLUGIN_DIR = pluginDir;
+        extra.PLUGINS = "new-item";
     }
     const server: Server = {
         proc: spawn("node", ["dist/main.js"], {
@@ -147,8 +152,9 @@ const b = await startServer(9902, scoped, true);
 // An unrestricted instance without the plugin, for setup and inspection only.
 const c = await startServer(9903, {}, false);
 try {
-    check("plugin-loaded", new RegExp(`Plugins from .*new-item\\.mjs; ctx\\.store in ${OPS_DB}`).test(a.logs) && /new-item\.mjs; ctx\.store/.test(b.logs),
-        (a.logs.match(/Plugins from .*/)?.[0] ?? "no plugin line").replace(/\/tmp\/\S+/, "<tmp>"));
+    const loadedLine = /Plugin loaded: new-item \(new-item\.mjs -> \S+\/\.\.2026_11_29_00_00_00\.000000001\/new-item\.mjs\)/;
+    check("plugin-loaded", loadedLine.test(a.logs) && loadedLine.test(b.logs) && a.logs.includes(`Plugins: ctx.store in ${OPS_DB}.`),
+        (a.logs.match(/Plugin loaded: .*/)?.[0] ?? "no plugin line").replace(/\/tmp\/\S+?\/\.\./, "<tmp>/.."));
     const onC = await connect(c.port);
     await onC("write_note", { path: "ToDo/items/README.md", content: "Not an item." });
 

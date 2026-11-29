@@ -92,7 +92,7 @@ describe("backslash paths in the fork's tools (#76)", () => {
         const loadPlugin = async () => {
             const pluginDir = await mkdtemp(join(dir, "p-"));
             await writeFile(join(pluginDir, "paths.mjs"), PLUGIN);
-            await loadPlugins(pluginDir, { server, toolNames, vault, searchIndex, vaultName: "vault", readOnly: false, writeFolders: scope });
+            await loadPlugins(pluginDir, { kind: "all" }, { server, toolNames, vault, searchIndex, vaultName: "vault", readOnly: false, writeFolders: scope });
         };
         /** Nothing written: both notes as seeded, and no file named with a backslash anywhere. */
         const untouched = async () => {

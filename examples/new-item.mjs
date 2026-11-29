@@ -1,9 +1,11 @@
 /**
  * new_item: create the next numbered work item, `ToDo/items/moo-NNN.md`.
  *
- * Load it with PLUGIN_DIR (copy this file into that directory). It needs
+ * Load it with PLUGINS=new-item, with this file as `new-item.mjs` in the
+ * plugin directory (PLUGIN_DIR, else `plugins/` in DATA_DIR). It needs
  * OPS_DATABASE, for `ctx.store`, and write access to the folder, for example
- * WRITE_FOLDERS=ToDo:create+update.
+ * WRITE_FOLDERS=ToDo:create+update. Its counter is the store document
+ * `plugin:new-item.mjs:counter`: keep the file name, or numbering restarts.
  *
  * Numbering. Numbers are unique when several agents and several server
  * instances call new_item at once, and never handed out twice. The counter

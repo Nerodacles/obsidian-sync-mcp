@@ -564,7 +564,7 @@ describe("READ_FOLDERS for plugins and attachments", () => {
             const log = console.log;
             console.log = () => {};
             try {
-                await loadPlugins(pluginDir, { server, toolNames, vault, searchIndex: index, vaultName: "V", readOnly: false, writeFolders: null, readFolders: scope, store: docs });
+                await loadPlugins(pluginDir, { kind: "all" }, { server, toolNames, vault, searchIndex: index, vaultName: "V", readOnly: false, writeFolders: null, readFolders: scope, store: docs });
             } finally {
                 console.log = log;
             }

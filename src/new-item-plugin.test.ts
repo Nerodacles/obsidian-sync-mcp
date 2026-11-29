@@ -277,7 +277,7 @@ describe("new_item plugin: loaded by the server", () => {
             for (const [k, v] of Object.entries({ NEW_ITEM_TIMEZONE: undefined, DISPLAY_TIMEZONE: undefined, ...env })) {
                 if (v === undefined) delete process.env[k]; else process.env[k] = v;
             }
-            await loadPlugins(pluginDir, { server, toolNames, vault, searchIndex, vaultName: "Work Vault", readOnly, writeFolders, store: withStore ? docs : undefined });
+            await loadPlugins(pluginDir, { kind: "names", names: ["new-item"] }, { server, toolNames, vault, searchIndex, vaultName: "Work Vault", readOnly, writeFolders, store: withStore ? docs : undefined });
         } finally {
             console.log = log;
             for (const [k, v] of Object.entries(saved)) {

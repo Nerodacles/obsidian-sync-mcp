@@ -166,7 +166,9 @@ Agent connects → /oauth/authorize → password page → /oauth/approve
 | `get_conflict` | vault (every live leaf) | — |
 | `resolve_conflict` | vault | vault + index |
 
-`edit_note`, `set_properties` and `append_to_section` share one write path: a pure text function (`applyEdit`, or `src/structured-edits.ts`) passed to the backend's `updateNote`, which re-applies it to newer text when the revision check refuses the write (CouchDB mode); local mode reads, applies and writes once.
+`edit_note`, `set_properties` and `append_to_section` share one write path, `editNoteChecked` in `tools.ts`: a pure text function (`applyEdit`, or `src/structured-edits.ts`) passed to the backend's `updateNote`, which re-applies it to newer text when the revision check refuses the write (CouchDB mode); local mode reads, applies and writes once.
+
+Plugins (`src/plugins.ts`, off unless `PLUGINS` is set) add more tools at startup, after the built-in ones, never under a built-in tool's name. Their vault access goes through a guarded wrapper that refuses non-string paths and content, applies `READ_ONLY`, and then calls the same functions the built-in write tools call (`writeNoteChecked`, `editNoteChecked`, `deleteNoteChecked`, `moveNoteChecked` in `tools.ts`), so the `READ_FOLDERS` and `WRITE_FOLDERS` checks, retry budget and answers are one code path. Fork additions on top of upstream's loader: `ctx.store` (`src/plugin-store.ts`, documents `plugin:<file name>:<key>` in `OPS_DATABASE`), `writes: true` tools (wrapped for `op_id` by `registerTools`' `addTool`, left out under `READ_ONLY`) and `PluginWriteError.code`, taken from the refusal the shared write functions return.
 
 ## Build (`tsup.config.ts`)
 
