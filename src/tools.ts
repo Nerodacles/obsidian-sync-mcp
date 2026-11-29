@@ -945,8 +945,9 @@ export function registerTools(
                     lines.push(`The note is still there, but the links to it in ${unlinkedPaths.join(", ")} are already plain text.`);
                 }
             }
-            // A failed delete that unlinked nothing changed nothing, so there is no list for the index state to qualify.
-            if (searchIndex.state !== "ready" && (ok || unlinkedNotes > 0)) {
+            // A failed delete with no linking note found has no list for the index state to qualify (and then
+            // answers exactly as delete_note unlink=false and a plugin's deleteNote do).
+            if (searchIndex.state !== "ready" && (ok || linkers.length > 0)) {
                 lines.push(`The search index is still ${searchIndex.state}, so notes linking to ${path} may be missing from this list.`);
             }
             lines.push(...details);
