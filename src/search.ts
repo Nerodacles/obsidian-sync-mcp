@@ -12,6 +12,7 @@ import { dirname } from "path";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from "crypto";
 import { PARSER_VERSION, parseFrontmatterAndLinks } from "./parse.js";
 import { isValidNotePath } from "./note-path.js";
+import { isValidAttachmentPath } from "./attachment-path.js";
 
 
 function encrypt(text: string, passphrase: string): string {
@@ -217,14 +218,20 @@ export class SearchIndex {
                 raw = decrypt(raw, this.passphrase);
             }
             const data = JSON.parse(raw);
+            // Keys a newer path check refuses (e.g. Windows-style 'sub\x.md'
+            // saved before backslashes were refused) are dropped: listings and
+            // the startup prune never see them, so they would stay as ghosts.
             for (const [path, mtime] of Object.entries(data.mtimes ?? {})) {
+                if (!isValidNotePath(path)) continue;
                 this.mtimes.set(path, mtime as number);
                 this.knownPaths.add(path);
             }
             for (const [path, t] of Object.entries(data.tags ?? {})) {
+                if (!isValidNotePath(path)) continue;
                 this.tags.set(path, t as string[]);
             }
             for (const [path, l] of Object.entries(data.links ?? {})) {
+                if (!isValidNotePath(path)) continue;
                 const targets = l as string[];
                 this.links.set(path, targets);
                 for (const target of targets) {
@@ -236,15 +243,16 @@ export class SearchIndex {
             // Hashes, titles and properties from another parser version are dropped, so
             // those notes are parsed again by the startup rebuild.
             if (data.parser === PARSER_VERSION) {
-                for (const [path, h] of Object.entries(data.hashes ?? {})) this.hashes.set(path, h as string);
-                for (const [path, t] of Object.entries(data.titles ?? {})) this.titles.set(path, t as string);
-                for (const [path, a] of Object.entries(data.aliases ?? {})) this.aliases.set(path, a as string[]);
-                for (const [path, n] of Object.entries(data.nameProps ?? {})) this.nameProps.set(path, n as string);
+                for (const [path, h] of Object.entries(data.hashes ?? {})) if (isValidNotePath(path)) this.hashes.set(path, h as string);
+                for (const [path, t] of Object.entries(data.titles ?? {})) if (isValidNotePath(path)) this.titles.set(path, t as string);
+                for (const [path, a] of Object.entries(data.aliases ?? {})) if (isValidNotePath(path)) this.aliases.set(path, a as string[]);
+                for (const [path, n] of Object.entries(data.nameProps ?? {})) if (isValidNotePath(path)) this.nameProps.set(path, n as string);
                 for (const [path, p] of Object.entries(data.properties ?? {})) {
-                    this.properties.set(path, p as Record<string, string | string[]>);
+                    if (isValidNotePath(path)) this.properties.set(path, p as Record<string, string | string[]>);
                 }
             }
             for (const [path, v] of Object.entries(data.attachments ?? {})) {
+                if (!isValidAttachmentPath(path)) continue;
                 const [size, mtime] = v as [number, number];
                 this.attachments.set(path, { size, mtime });
             }
