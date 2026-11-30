@@ -1,6 +1,6 @@
 # This fork
 
-`main` of this fork is upstream [es617/obsidian-sync-mcp](https://github.com/es617/obsidian-sync-mcp) main at `22df191` (v0.14.0 `cf33b30` plus #76, #77, #79, #80, #73 and #74, brought in with merge commits) plus the features below, each merged from its own branch with a merge commit, so each one can be rebased or dropped on its own when upstream moves. Everything not listed here is upstream's.
+`main` of this fork is upstream [es617/obsidian-sync-mcp](https://github.com/es617/obsidian-sync-mcp) main at `83529a3`, release v0.15.0 (brought in with merge commits) plus the features below (the CHANGELOG is upstream's; fork features are listed here only), each merged from its own branch with a merge commit, so each one can be rebased or dropped on its own when upstream moves. Everything not listed here is upstream's.
 
 ## Features in main
 
