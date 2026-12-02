@@ -10,7 +10,10 @@
 // Two independent bounds:
 // - BoundedEventStore: one store shared by all sessions, capped by event count
 //   and approximate bytes, oldest evicted first. A long, busy session stays
-//   bounded too; resumption (Last-Event-ID) still works within the window.
+//   bounded too. Resumption (Last-Event-ID) replays what is still stored; an
+//   evicted id still names its stream (the id carries it), so a client that
+//   reconnects its standalone GET stream gets that stream back, minus the
+//   evicted messages, instead of a 400.
 // - SessionReaper: closes sessions that sent no request for `idleMs`. Closing
 //   runs the transport's onclose, which removes the session from mcp-proxy's
 //   table and from FastMCP's list. A request on a reaped session gets 404
@@ -18,6 +21,9 @@
 //   re-initializing.
 
 type JsonRpcMessage = Record<string, unknown>;
+
+const SEQ_WIDTH = 10;
+const SEQ_PATTERN = /^[0-9a-z]{10}$/;
 
 /** Structural copy of the SDK's EventStore (mcp-proxy bundles its own SDK). */
 export interface EventStoreLike {
@@ -28,6 +34,7 @@ export interface EventStoreLike {
 
 interface StoredEvent {
     streamId: string;
+    seq: number;
     message: JsonRpcMessage;
     bytes: number;
 }
@@ -59,13 +66,14 @@ export class BoundedEventStore implements EventStoreLike {
     }
 
     async storeEvent(streamId: string, message: JsonRpcMessage): Promise<string> {
-        const eventId = `${streamId}_${(++this.seq).toString(36).padStart(10, "0")}`;
+        const seq = ++this.seq;
+        const eventId = `${streamId}_${seq.toString(36).padStart(SEQ_WIDTH, "0")}`;
         // Approximate: the serialized size, which is what the message costs as text.
         const bytes = JSON.stringify(message).length;
         // A single event larger than the byte cap is never kept: storing it
         // would evict everything else and still exceed the cap.
         if (bytes > this.maxBytes || this.maxEvents === 0) return eventId;
-        this.events.set(eventId, { streamId, message, bytes });
+        this.events.set(eventId, { streamId, seq, message, bytes });
         this.totalBytes += bytes;
         while (this.events.size > this.maxEvents || this.totalBytes > this.maxBytes) {
             const oldest = this.events.keys().next().value as string;
@@ -75,19 +83,33 @@ export class BoundedEventStore implements EventStoreLike {
         return eventId;
     }
 
+    /** Stream and sequence of an id this store issued, stored or evicted; undefined for anything else. */
+    private parse(eventId: string): { streamId: string; seq: number } | undefined {
+        const stored = this.events.get(eventId);
+        if (stored) return stored;
+        const cut = eventId.lastIndexOf("_");
+        if (cut <= 0) return undefined;
+        const tail = eventId.slice(cut + 1);
+        if (!SEQ_PATTERN.test(tail)) return undefined;
+        const seq = parseInt(tail, 36);
+        // Not issued by this process (e.g. from before a restart): unknown.
+        if (seq < 1 || seq > this.seq) return undefined;
+        return { streamId: eventId.slice(0, cut), seq };
+    }
+
     async getStreamIdForEventId(eventId: string): Promise<string | undefined> {
-        return this.events.get(eventId)?.streamId;
+        return this.parse(eventId)?.streamId;
     }
 
     async replayEventsAfter(lastEventId: string, { send }: { send: (eventId: string, message: JsonRpcMessage) => Promise<void> }): Promise<string> {
-        const last = this.events.get(lastEventId);
-        // Unknown or evicted: nothing to replay (same answer as the SDK's example store).
+        const last = this.parse(lastEventId);
         if (!last) return "";
-        let after = false;
+        // Sequence numbers are global and eviction is oldest-first, so the
+        // stored events of this stream with a higher sequence are exactly the
+        // ones after lastEventId that are still available.
         const pending: Array<[string, JsonRpcMessage]> = [];
         for (const [id, event] of this.events) {
-            if (id === lastEventId) { after = true; continue; }
-            if (after && event.streamId === last.streamId) pending.push([id, event.message]);
+            if (event.streamId === last.streamId && event.seq > last.seq) pending.push([id, event.message]);
         }
         for (const [id, message] of pending) await send(id, message);
         return last.streamId;

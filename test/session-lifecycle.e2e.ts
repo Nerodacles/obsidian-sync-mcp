@@ -17,6 +17,10 @@
  *   reaped     MCP_SESSION_IDLE_TIMEOUT_SECONDS=2: a session idle for 5 s
  *              answers 404, a session that keeps calling stays open, and a
  *              new session works.
+ *   resume     a client on protocol 2025-11-25 reconnects (GET with
+ *              Last-Event-ID) using the priming event id of an earlier
+ *              response, after enough traffic to evict that event from the
+ *              bounded store: the reconnect still gets 200 (not 400).
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -91,11 +95,10 @@ async function heapMiB(server: Server): Promise<number> {
 class Session {
     sid = "";
     private rid = 0;
-    constructor(private url: string) {}
     async post(body: unknown): Promise<{ status: number; text: string }> {
         const headers: Record<string, string> = {
             Authorization: `Bearer ${AUTH}`, "Content-Type": "application/json",
-            Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18",
+            Accept: "application/json, text/event-stream", "MCP-Protocol-Version": this.protocol,
         };
         if (this.sid) headers["Mcp-Session-Id"] = this.sid;
         const r = await fetch(this.url, { method: "POST", headers, body: JSON.stringify(body) });
@@ -103,8 +106,14 @@ class Session {
         if (!this.sid) this.sid = r.headers.get("mcp-session-id") ?? "";
         return { status: r.status, text };
     }
+    constructor(private url: string, private protocol = "2025-06-18") {}
+    headers(): Record<string, string> {
+        const h: Record<string, string> = { Authorization: `Bearer ${AUTH}`, "MCP-Protocol-Version": this.protocol };
+        if (this.sid) h["Mcp-Session-Id"] = this.sid;
+        return h;
+    }
     async init(): Promise<void> {
-        const r = await this.post({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "vault-feeder", version: "1" } } });
+        const r = await this.post({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: this.protocol, capabilities: {}, clientInfo: { name: "vault-feeder", version: "1" } } });
         if (r.status !== 200) throw new Error(`initialize: HTTP ${r.status}`);
         await this.post({ jsonrpc: "2.0", method: "notifications/initialized" });
     }
@@ -119,7 +128,7 @@ class Session {
         const id = this.rid + 1;
         const r = await this.callRaw(name, args);
         if (r.status !== 200) throw new Error(`${name}: HTTP ${r.status}`);
-        const lines = r.text.startsWith("{") ? [r.text] : r.text.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
+        const lines = r.text.startsWith("{") ? [r.text] : r.text.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter((l) => l !== "");
         const msg = lines.map((l) => JSON.parse(l)).find((m) => m.id === id);
         if (!msg || msg.error || msg.result?.isError) throw new Error(`${name}: ${JSON.stringify(msg).slice(0, 300)}`);
         return msg.result.content[0].text;
@@ -197,6 +206,52 @@ async function reapScenario(port: number): Promise<void> {
     }
 }
 
+/** Opens the standalone GET stream and returns its HTTP status and the first event id it carries. */
+async function openGetStream(s: Session, url: string, lastEventId?: string): Promise<{ status: number; eventId?: string; body: string }> {
+    const ctrl = new AbortController();
+    const headers = { ...s.headers(), Accept: "text/event-stream", ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}) };
+    const r = await fetch(url, { method: "GET", headers, signal: ctrl.signal });
+    if (r.status !== 200 || !r.headers.get("content-type")?.includes("text/event-stream")) {
+        const body = await r.text();
+        return { status: r.status, body };
+    }
+    let text = "";
+    const reader = r.body!.getReader();
+    const deadline = Date.now() + 1000;
+    while (Date.now() < deadline && !/^id: /m.test(text)) {
+        const chunk = await Promise.race([reader.read(), sleep(250).then(() => null)]);
+        if (chunk && !chunk.done) text += new TextDecoder().decode(chunk.value);
+        if (chunk?.done) break;
+    }
+    ctrl.abort();
+    await reader.cancel().catch(() => {});
+    return { status: r.status, eventId: text.match(/^id: (.+)$/m)?.[1], body: "" };
+}
+
+async function resumeScenario(port: number): Promise<void> {
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    try {
+        const s = new Session(server.url, "2025-11-25");
+        await s.init();
+        // On 2025-11-25 every POST response stream starts with a priming event
+        // whose id a client keeps for resumption; production reconnects use
+        // ids of the standalone stream, which this server only fills with
+        // notifications, but the store path is the same.
+        const primed = (await s.callRaw("read_note", { path: "k8s-moo/n0.md" })).text.match(/^id: (.+)$/m)?.[1];
+        if (!primed) {
+            report("resume", false, "no priming event id on a 2025-11-25 POST response");
+            return;
+        }
+        // Each call stores a priming event and a response: 1200 events > the 1000 cap.
+        for (let i = 0; i < 600; i++) await s.call("read_note", { path: `k8s-moo/n${i % NOTES}.md` });
+        const again = await openGetStream(s, server.url, primed);
+        report("resume", again.status === 200, `reconnect with an evicted Last-Event-ID: HTTP ${again.status}${again.body ? ` ${again.body.slice(0, 120)}` : ""} (want 200)`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+await resumeScenario(9904);
 await growthScenario("abandoned", 9901, false);
 await growthScenario("one-session", 9902, true);
 await reapScenario(9903);

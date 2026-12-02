@@ -10,8 +10,9 @@ describe("BoundedEventStore", () => {
         const ids: string[] = [];
         for (let i = 0; i < 10; i++) ids.push(await store.storeEvent("s", msg(i)));
         assert.equal(store.size, 3);
-        assert.equal(await store.getStreamIdForEventId(ids[6]), undefined);
-        assert.equal(await store.getStreamIdForEventId(ids[7]), "s");
+        const sent: string[] = [];
+        await store.replayEventsAfter(ids[0], { send: async (id) => { sent.push(id); } });
+        assert.deepEqual(sent, ids.slice(7));
     });
 
     it("caps the approximate bytes, evicting the oldest", async () => {
@@ -25,8 +26,10 @@ describe("BoundedEventStore", () => {
         const store = new BoundedEventStore({ maxEvents: 10, maxBytes: 100 });
         await store.storeEvent("s", msg(1));
         const big = await store.storeEvent("s", msg(2, "z".repeat(500)));
-        assert.equal(await store.getStreamIdForEventId(big), undefined);
         assert.equal(store.size, 1, "the small event is not evicted by a refused big one");
+        let sent = 0;
+        await store.replayEventsAfter(big, { send: async () => { sent++; } });
+        assert.equal(sent, 0);
     });
 
     it("replays only later events of the same stream", async () => {
@@ -41,13 +44,27 @@ describe("BoundedEventStore", () => {
         assert.deepEqual(sent, [a3, a4]);
     });
 
-    it("replays nothing for an evicted or unknown event id", async () => {
-        const store = new BoundedEventStore({ maxEvents: 1, maxBytes: 1 << 20 });
-        const first = await store.storeEvent("a", msg(1));
-        await store.storeEvent("a", msg(2));
+    it("an evicted id still names its stream and replays what is left of it", async () => {
+        const store = new BoundedEventStore({ maxEvents: 2, maxBytes: 1 << 20 });
+        const first = await store.storeEvent("_GET_stream", msg(1));
+        await store.storeEvent("_GET_stream", msg(2));
+        await store.storeEvent("other", msg(3));
+        const a4 = await store.storeEvent("_GET_stream", msg(4));
+        assert.equal(store.size, 2);
+        assert.equal(await store.getStreamIdForEventId(first), "_GET_stream");
+        const sent: string[] = [];
+        assert.equal(await store.replayEventsAfter(first, { send: async (id) => { sent.push(id); } }), "_GET_stream");
+        assert.deepEqual(sent, [a4], "the evicted msg 2 is gone; msg 4 is replayed");
+    });
+
+    it("refuses ids it never issued", async () => {
+        const store = new BoundedEventStore({ maxEvents: 10, maxBytes: 1 << 20 });
+        await store.storeEvent("a", msg(1));
         let sent = 0;
-        assert.equal(await store.replayEventsAfter(first, { send: async () => { sent++; } }), "");
-        assert.equal(await store.replayEventsAfter("nope", { send: async () => { sent++; } }), "");
+        for (const bogus of ["nope", "a_", "_0000000001", "a_zzzzzzzzzz", "a_00000000001", "a_0000000000"]) {
+            assert.equal(await store.getStreamIdForEventId(bogus), undefined, bogus);
+            assert.equal(await store.replayEventsAfter(bogus, { send: async () => { sent++; } }), "", bogus);
+        }
         assert.equal(sent, 0);
     });
 });
