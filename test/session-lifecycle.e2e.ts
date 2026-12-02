@@ -1,0 +1,207 @@
+/**
+ * Session memory against the built server, local mode (no CouchDB needed).
+ *
+ * Run: npm run test:session-lifecycle   (builds first)
+ *
+ * Replays the vault-feeder pattern: a curl client that opens a session, makes
+ * about 125 tool calls (mostly read_note) and exits WITHOUT the DELETE that
+ * ends a session. Before the fix every such session stayed open forever and
+ * mcp-proxy's per-session event store kept every response it sent, so the
+ * heap grew by the bytes of every response (2 MiB per run at production note
+ * sizes, until the 512 MiB pod died).
+ *
+ * Scenarios (each prints PASS or FAIL; the run exits 1 on any FAIL):
+ *   abandoned  20 abandoned sessions, reaper off: heap after GC grows by less
+ *              than 3 MiB (the event store is bounded and shared).
+ *   one-session 20 runs in one live session, reaper off: same bound.
+ *   reaped     MCP_SESSION_IDLE_TIMEOUT_SECONDS=2: a session idle for 5 s
+ *              answers 404, a session that keeps calling stays open, and a
+ *              new session works.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const AUTH = randomBytes(24).toString("hex");
+const NOTES = 105;
+const RUNS = 20;
+const MAX_GROWTH_MIB = 3;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function noteBody(i: number, run: number): string {
+    // ~16 KB, the size of a mirrored repo doc.
+    const para = `Line about service ${i} in run ${run}. `.repeat(48);
+    return `---\ntype: tool\ntags: [k8s, topic${i % 5}]\n---\n# Note ${i}\n\n` + Array.from({ length: 10 }, () => para).join("\n\n") + "\n";
+}
+
+interface Server { proc: ChildProcess; logs: string; dir: string; url: string; probe: string }
+
+async function startServer(port: number, env: Record<string, string>): Promise<Server> {
+    const dir = await mkdtemp(join(tmpdir(), "session-e2e-"));
+    const vaultPath = join(dir, "vault");
+    await mkdir(join(vaultPath, "k8s-moo"), { recursive: true });
+    await mkdir(join(vaultPath, "mocs"), { recursive: true });
+    for (let i = 0; i < NOTES; i++) await writeFile(join(vaultPath, "k8s-moo", `n${i}.md`), noteBody(i, 0));
+    for (let m = 0; m < 10; m++) await writeFile(join(vaultPath, "mocs", `m${m}.md`), noteBody(m, 0));
+    const probe = join(dir, "heap.json");
+    const server: Server = {
+        proc: spawn("node", ["--expose-gc", "--import", "./test/heap-probe.mjs", "dist/main.js"], {
+            env: {
+                ...process.env, PORT: String(port), HOST: "127.0.0.1", MCP_AUTH_TOKEN: AUTH,
+                VAULT_PATH: vaultPath, VAULT_NAME: "SessionVault", DATA_DIR: join(dir, "data"), HEAP_PROBE_FILE: probe, ...env,
+            },
+            stdio: "pipe",
+        }),
+        logs: "", dir, url: `http://127.0.0.1:${port}/mcp`, probe,
+    };
+    server.proc.stdout?.on("data", (d) => { server.logs += d.toString(); });
+    server.proc.stderr?.on("data", (d) => { server.logs += d.toString(); });
+    const start = Date.now();
+    while (Date.now() - start < 30000) {
+        if (server.proc.exitCode !== null) throw new Error(`server exited:\n${server.logs}`);
+        try {
+            const s = new Session(server.url);
+            await s.init();
+            await s.close();
+            // The index is built in the background; list_notes needs it.
+            if (!(await new Session(server.url).initAnd((x) => x.call("list_notes", { folder: "k8s-moo", limit: 100000 }))).includes(" Index: ")) return server;
+        } catch { /* not ready */ }
+        await sleep(250);
+    }
+    throw new Error(`server did not start:\n${server.logs}`);
+}
+
+async function stopServer(server: Server): Promise<void> {
+    server.proc.kill("SIGKILL");
+    await sleep(200);
+    await rm(server.dir, { recursive: true, force: true });
+}
+
+async function heapMiB(server: Server): Promise<number> {
+    if (existsSync(server.probe)) rmSync(server.probe);
+    server.proc.kill("SIGUSR2");
+    for (let i = 0; i < 300 && !existsSync(server.probe); i++) await sleep(50);
+    await sleep(100);
+    return JSON.parse(readFileSync(server.probe, "utf8")).heapUsed / 1048576;
+}
+
+class Session {
+    sid = "";
+    private rid = 0;
+    constructor(private url: string) {}
+    async post(body: unknown): Promise<{ status: number; text: string }> {
+        const headers: Record<string, string> = {
+            Authorization: `Bearer ${AUTH}`, "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18",
+        };
+        if (this.sid) headers["Mcp-Session-Id"] = this.sid;
+        const r = await fetch(this.url, { method: "POST", headers, body: JSON.stringify(body) });
+        const text = await r.text();
+        if (!this.sid) this.sid = r.headers.get("mcp-session-id") ?? "";
+        return { status: r.status, text };
+    }
+    async init(): Promise<void> {
+        const r = await this.post({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "vault-feeder", version: "1" } } });
+        if (r.status !== 200) throw new Error(`initialize: HTTP ${r.status}`);
+        await this.post({ jsonrpc: "2.0", method: "notifications/initialized" });
+    }
+    async initAnd<T>(fn: (s: Session) => Promise<T>): Promise<T> {
+        await this.init();
+        try { return await fn(this); } finally { await this.close(); }
+    }
+    async callRaw(name: string, args: Record<string, unknown>): Promise<{ status: number; text: string }> {
+        return this.post({ jsonrpc: "2.0", id: ++this.rid, method: "tools/call", params: { name, arguments: args } });
+    }
+    async call(name: string, args: Record<string, unknown>): Promise<string> {
+        const id = this.rid + 1;
+        const r = await this.callRaw(name, args);
+        if (r.status !== 200) throw new Error(`${name}: HTTP ${r.status}`);
+        const lines = r.text.startsWith("{") ? [r.text] : r.text.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
+        const msg = lines.map((l) => JSON.parse(l)).find((m) => m.id === id);
+        if (!msg || msg.error || msg.result?.isError) throw new Error(`${name}: ${JSON.stringify(msg).slice(0, 300)}`);
+        return msg.result.content[0].text;
+    }
+    async close(): Promise<void> {
+        await fetch(this.url, { method: "DELETE", headers: { Authorization: `Bearer ${AUTH}`, "Mcp-Session-Id": this.sid, "MCP-Protocol-Version": "2025-06-18" } });
+    }
+}
+
+/** One vault-feeder run: list, read every note, write and read back four, list by tag and MOCs. */
+async function feederRun(s: Session, run: number): Promise<void> {
+    await s.call("list_notes", { folder: "k8s-moo", limit: 100000 });
+    for (let i = 0; i < NOTES; i++) await s.call("read_note", { path: `k8s-moo/n${i}.md` });
+    for (let k = 0; k < 4; k++) {
+        const i = (run * 4 + k) % NOTES;
+        await s.call("write_note", { path: `k8s-moo/n${i}.md`, content: noteBody(i, run) });
+        await s.call("read_note", { path: `k8s-moo/n${i}.md` });
+    }
+    for (let t = 0; t < 5; t++) await s.call("list_notes", { tag: `topic${t}`, limit: 100000 });
+    await s.call("list_notes", { folder: "mocs", limit: 100000 });
+}
+
+let failures = 0;
+function report(name: string, ok: boolean, detail: string): void {
+    console.log(`${ok ? "PASS" : "FAIL"} ${name}: ${detail}`);
+    if (!ok) failures++;
+}
+
+async function growthScenario(name: string, port: number, oneSession: boolean): Promise<void> {
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    try {
+        let shared: Session | undefined;
+        const session = async () => {
+            if (oneSession) {
+                if (!shared) { shared = new Session(server.url); await shared.init(); }
+                return shared;
+            }
+            const s = new Session(server.url);
+            await s.init();
+            return s; // abandoned: no DELETE, like the feeder
+        };
+        // Warm-up: JIT, caches, and a bounded store filling to its cap.
+        for (let r = 0; r < 10; r++) await feederRun(await session(), r);
+        const before = await heapMiB(server);
+        for (let r = 10; r < 10 + RUNS; r++) await feederRun(await session(), r);
+        const after = await heapMiB(server);
+        const growth = after - before;
+        report(name, growth < MAX_GROWTH_MIB, `heap after GC ${before.toFixed(1)} -> ${after.toFixed(1)} MiB over ${RUNS} runs (+${growth.toFixed(2)}, limit ${MAX_GROWTH_MIB})`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+async function reapScenario(port: number): Promise<void> {
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "2" });
+    try {
+        const idle = new Session(server.url);
+        await idle.init();
+        await idle.call("read_note", { path: "k8s-moo/n0.md" });
+        const busy = new Session(server.url);
+        await busy.init();
+        for (let i = 0; i < 10; i++) {
+            await busy.call("read_note", { path: "k8s-moo/n1.md" });
+            await sleep(500);
+        }
+        const idleStatus = (await idle.callRaw("read_note", { path: "k8s-moo/n0.md" })).status;
+        let busyOk = true;
+        try { await busy.call("read_note", { path: "k8s-moo/n1.md" }); } catch { busyOk = false; }
+        const fresh = new Session(server.url);
+        let freshOk = true;
+        try { await fresh.initAnd((s) => s.call("read_note", { path: "k8s-moo/n2.md" })); } catch { freshOk = false; }
+        report("reaped", idleStatus === 404 && busyOk && freshOk, `idle session after 5 s: HTTP ${idleStatus} (want 404); active session still served: ${busyOk}; new session works: ${freshOk}`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+await growthScenario("abandoned", 9901, false);
+await growthScenario("one-session", 9902, true);
+await reapScenario(9903);
+if (failures > 0) {
+    console.log(`${failures} scenario(s) failed`);
+    process.exit(1);
+}
+console.log("all scenarios passed");

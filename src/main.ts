@@ -22,6 +22,7 @@ import { CouchDocStore } from "./plugin-store.js";
 import { CouchOpStore } from "./op-store.js";
 import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
+import { BoundedEventStore, SessionReaper } from "./session-lifecycle.js";
 
 // Suppress livesync-commonlib logs that expose vault file paths in production.
 // Set LOG_LEVEL=debug to see all library logs during development.
@@ -105,6 +106,17 @@ const ATTACHMENT_MAX_BYTES = parsePositiveInt("ATTACHMENT_MAX_BYTES", 20 * 1024 
 // Inline base64 costs ~1 output token per 2.5 bytes; 32 KB is already ~13k tokens.
 const ATTACHMENT_INLINE_MAX_BYTES = parsePositiveInt("ATTACHMENT_INLINE_MAX_BYTES", 32 * 1024);
 const ATTACHMENT_UPLOAD_TTL_SECONDS = parsePositiveInt("ATTACHMENT_UPLOAD_TTL_SECONDS", 600);
+// Sessions with no request for this long are closed (see session-lifecycle.ts); 0 keeps them forever.
+const MCP_SESSION_IDLE_TIMEOUT_SECONDS = (() => {
+    const raw = process.env.MCP_SESSION_IDLE_TIMEOUT_SECONDS;
+    if (raw === undefined || raw.trim() === "") return 3600;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 0) {
+        console.error(`MCP_SESSION_IDLE_TIMEOUT_SECONDS must be a non-negative integer, got '${raw}'.`);
+        process.exit(1);
+    }
+    return n;
+})();
 let ATTACHMENT_EXTENSIONS: Set<string>;
 try {
     ATTACHMENT_EXTENSIONS = parseAttachmentExtensions(process.env.ATTACHMENT_EXTENSIONS);
@@ -472,12 +484,19 @@ const serverOptions: ConstructorParameters<typeof FastMCP>[0] = {
     instructions: MCP_EXTRA_INSTRUCTIONS ? `${BASE_INSTRUCTIONS}\n\n${MCP_EXTRA_INSTRUCTIONS}` : BASE_INSTRUCTIONS,
 };
 
+// Session lifecycle (see session-lifecycle.ts). The authenticate hooks below run
+// on every POST to the MCP endpoint and stamp the session's last activity.
+let sessionReaper: SessionReaper | undefined;
+// One store for all sessions instead of mcp-proxy's unbounded store per session.
+const eventStore = new BoundedEventStore({ maxEvents: 1000, maxBytes: 8 * 1024 * 1024 });
+
 // Auth
 import type { AuthHandle } from "./auth.js";
 let auth: AuthHandle | null = null;
 
 if (AUTH_TOKEN) {
     serverOptions.authenticate = async (req: import("http").IncomingMessage) => {
+        sessionReaper?.touch(req.headers["mcp-session-id"]);
         const header = req.headers["authorization"];
         // Accept static Bearer token (for curl, MCP Inspector, custom agents)
         const expected = `Bearer ${AUTH_TOKEN}`;
@@ -506,6 +525,7 @@ if (AUTH_TOKEN) {
     // localhost; MCP_ALLOWED_HOSTS extends it for legit LAN/private-network use.
     const allowedHosts = buildAllowedHosts(process.env.MCP_ALLOWED_HOSTS);
     serverOptions.authenticate = async (req: import("http").IncomingMessage) => {
+        sessionReaper?.touch(req.headers["mcp-session-id"]);
         // Host check defeats DNS rebinding; Origin check defeats a direct
         // cross-origin browser fetch to loopback (the transport sends wildcard CORS).
         if (!isHostAllowed(req.headers["host"], allowedHosts)) {
@@ -640,6 +660,21 @@ setInterval(async () => {
 declareUtf8Charset();
 server.start({
     transportType: "httpStream",
-    httpStream: { port: PORT, endpoint: MCP_ENDPOINT, host: process.env.HOST ?? "0.0.0.0" },
+    httpStream: { port: PORT, endpoint: MCP_ENDPOINT, host: process.env.HOST ?? "0.0.0.0", eventStore },
 });
+if (MCP_SESSION_IDLE_TIMEOUT_SECONDS > 0) {
+    const idleMs = MCP_SESSION_IDLE_TIMEOUT_SECONDS * 1000;
+    const reaper = new SessionReaper({
+        idleMs,
+        // FastMCPSession.sessionId can be unset when connect() ran before the
+        // transport assigned the id; the transport always has it.
+        sessions: () => server.sessions.map((s) => ({
+            sessionId: s.sessionId ?? (s.server.transport as { sessionId?: string } | undefined)?.sessionId,
+            close: () => s.close(),
+        })),
+        onReap: (count) => console.log(`Closed ${count} MCP session${count === 1 ? "" : "s"} idle for over ${MCP_SESSION_IDLE_TIMEOUT_SECONDS}s (${server.sessions.length} open).`),
+    });
+    sessionReaper = reaper;
+    setInterval(() => { void reaper.sweep(); }, Math.min(Math.max(Math.floor(idleMs / 2), 1000), 60_000)).unref();
+}
 console.log(`obsidian-sync-mcp v${process.env.npm_package_version ?? "unknown"} listening on port ${PORT}`);
