@@ -28,6 +28,9 @@
 // - Idle means "no authenticated POST": mcp-proxy does not authenticate GETs,
 //   and a tool call that runs longer than idleMs is cut when its session is
 //   reaped.
+// - Only streamable-HTTP sessions are closed for being idle. Legacy /sse
+//   sessions are exempt (their POST /messages never authenticates, so they
+//   would look idle while busy); they end when their GET response closes.
 // - A resumed standalone GET stream replays what the session missed but does
 //   not receive later server-initiated messages; see BoundedEventStore.replay.
 
@@ -139,8 +142,13 @@ export class BoundedEventStore {
         // stored events of this session and stream with a higher sequence are
         // exactly the ones after lastEventId that are still available.
         const pending: Array<[string, JsonRpcMessage]> = [];
+        // Whether this session really has the stream: some event of it is
+        // still stored. The id's stream part is client text; see the return.
+        let streamStored = false;
         for (const [id, event] of this.events) {
-            if (event.owner === owner && event.streamId === last.streamId && event.seq > last.seq) pending.push([id, event.message]);
+            if (event.owner !== owner || event.streamId !== last.streamId) continue;
+            streamStored = true;
+            if (event.seq > last.seq) pending.push([id, event.message]);
         }
         for (const [id, message] of pending) await send(id, message);
         // The SDK maps the replay response under the id returned here and
@@ -154,7 +162,18 @@ export class BoundedEventStore {
         // (they are still stored, and the client's next reconnect replays
         // them). POST streams keep their id, so a response still pending
         // when the client resumes is written to the resumed stream.
-        return last.streamId === STANDALONE_STREAM ? "" : last.streamId;
+        // The same never-unmapped entry is why a POST stream id is returned
+        // only while this session still has an event of that stream stored:
+        // the id's stream part is whatever the client sent, so returning it
+        // as parsed let "junk<n>_<own key>_<issued seq>" add one mapping
+        // (about 2 KB) per GET for the session's lifetime, and a fresh
+        // UUID-shaped part does the same. Now a session can add a mapping
+        // only for a stream the server really opened for it (one per real
+        // POST stream it resumes; repeating an id reuses its entry), not one
+        // per GET. Cost: once every event of a stream is evicted, a response
+        // still pending on it is not written to the resumed stream.
+        if (last.streamId === STANDALONE_STREAM || !streamStored) return "";
+        return last.streamId;
     }
 }
 
@@ -189,16 +208,38 @@ export class UnboundEventStore implements EventStoreLike {
  * shape or does not hold `unbound`.
  */
 export function bindSessionEventStore(transport: unknown, unbound: EventStoreLike, view: EventStoreLike): boolean {
-    const inner = (transport as { _webStandardTransport?: { _eventStore?: unknown } } | undefined)?._webStandardTransport;
-    if (!inner || inner._eventStore !== unbound) return false;
+    if (!isStreamableHttpTransport(transport)) return false;
+    const inner = (transport as { _webStandardTransport: { _eventStore?: unknown } })._webStandardTransport;
+    if (inner._eventStore !== unbound) return false;
     inner._eventStore = view;
     return true;
+}
+
+/**
+ * Whether a session's transport is the SDK's streamable-HTTP one (the /mcp
+ * endpoint), the only kind the idle reaper closes. The legacy /sse transport
+ * (SSEServerTransport) is not: mcp-proxy routes its POST /messages around
+ * authenticate, so the reaper never hears of its activity, and the session
+ * ends by itself when its GET response closes. Same shape probe as
+ * bindSessionEventStore, so an SDK change breaks both together; the
+ * unbound-store warning is the tell (see FORK.md).
+ */
+export function isStreamableHttpTransport(transport: unknown): boolean {
+    const inner = (transport as { _webStandardTransport?: unknown } | undefined)?._webStandardTransport;
+    return typeof inner === "object" && inner !== null;
 }
 
 export interface ReapableSession {
     /** Identity across sweeps (the FastMCPSession); sessions without an id are tracked by it. */
     readonly ref: object;
     readonly sessionId?: string;
+    /**
+     * Never closed for being idle (a session with an id); the id-less
+     * cleanup still applies. Set for legacy /sse sessions: their POSTs
+     * never authenticate, so they would never count as activity, and their
+     * lifetime is the open GET response anyway.
+     */
+    readonly idleExempt?: boolean;
     close(): Promise<void>;
 }
 
@@ -266,6 +307,8 @@ export class SessionReaper {
                 else if (now - since > this.pendingGraceMs) uninitialized.push(session);
                 continue;
             }
+            // Not tracked at all: nothing to stamp, nothing to forget.
+            if (session.idleExempt) continue;
             live.add(id);
             const seen = this.lastSeen.get(id);
             // First sighting: the session was just created (its initialize

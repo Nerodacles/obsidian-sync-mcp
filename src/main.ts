@@ -22,7 +22,7 @@ import { CouchDocStore } from "./plugin-store.js";
 import { CouchOpStore } from "./op-store.js";
 import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
-import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore } from "./session-lifecycle.js";
+import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, isStreamableHttpTransport } from "./session-lifecycle.js";
 
 // Suppress livesync-commonlib logs that expose vault file paths in production.
 // Set LOG_LEVEL=debug to see all library logs during development.
@@ -691,6 +691,9 @@ server.on("connect", ({ session }) => {
         sessions: () => server.sessions.map((s) => ({
             ref: s,
             sessionId: s.sessionId ?? (s.server.transport as { sessionId?: string } | undefined)?.sessionId,
+            // Legacy /sse: its POSTs never reach authenticate (no touch), and
+            // it closes with its GET response. See isStreamableHttpTransport.
+            idleExempt: !isStreamableHttpTransport(s.server.transport),
             close: async () => {
                 await s.close();
                 // An initialized session leaves FastMCP's list through

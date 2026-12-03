@@ -35,6 +35,14 @@
  *              they leaked).
  *   unauth     requests that fail authentication but carry a valid session
  *              id do not keep that session open: it is reaped (404).
+ *   sse        MCP_SESSION_IDLE_TIMEOUT_SECONDS=2: a legacy /sse session that
+ *              POSTs to /messages every 450 ms stays open (all 202; it went
+ *              400 after about 3.6 s while the reaper closed it); once its
+ *              GET closes, its next POST is 400 and it leaves the list (an
+ *              idle /mcp session is then reaped: 404, "0 open").
+ *   junkstream 2000 GETs whose Last-Event-ID has the session's own key and an
+ *              issued sequence but a made-up stream part: heap after GC grows
+ *              by less than 2 MiB (about 2 KB each when each stayed mapped).
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -417,6 +425,78 @@ async function unauthTouchScenario(port: number): Promise<void> {
     }
 }
 
+async function junkStreamScenario(port: number): Promise<void> {
+    const N = 2000;
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    try {
+        const s = new Session(server.url);
+        await s.init();
+        // Any event id of its own gives the session's key and an issued sequence.
+        const own = /^id: (.+)$/m.exec((await s.post({ jsonrpc: "2.0", id: 1, method: "tools/list" })).text)?.[1] ?? "";
+        const key = /_([0-9a-z]{8})_[0-9a-z]{10}$/.exec(own)?.[1];
+        if (!key) { report("junkstream", false, `no own event id in the tools/list response (${own || "none"})`); return; }
+        await sleep(500);
+        const before = await heapMiB(server);
+        const statuses: Record<number, number> = {};
+        for (let i = 0; i < N; i++) {
+            const lei = i % 2 ? `junk${i}_${key}_0000000001` : `${crypto.randomUUID()}_${key}_0000000001`;
+            const r = await readGetStream(s, server.url, 0, lei);
+            statuses[r.status] = (statuses[r.status] ?? 0) + 1;
+        }
+        await sleep(1000);
+        const after = await heapMiB(server);
+        const plain = (await readGetStream(s, server.url, 200)).status;
+        const growth = after - before;
+        report("junkstream", statuses[200] === N && plain === 200 && growth < 2, `${N} GETs whose Last-Event-ID carries the session's own key and an issued sequence under a made-up stream (junk<n>, fresh UUIDs) ${JSON.stringify(statuses)}; heap after GC ${before.toFixed(1)} -> ${after.toFixed(1)} MiB (+${growth.toFixed(2)}, limit 2; about 2 KB each when every one stayed mapped); plain GET afterwards HTTP ${plain}`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+async function sseScenario(port: number): Promise<void> {
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "2" });
+    const base = server.url.replace(/\/mcp$/, "");
+    const ctrl = new AbortController();
+    try {
+        const r = await fetch(`${base}/sse`, { headers: { Accept: "text/event-stream", Authorization: `Bearer ${AUTH}` }, signal: ctrl.signal });
+        const reader = r.body!.getReader();
+        let text = "";
+        const deadline = Date.now() + 5000;
+        while (!/sessionId=/.test(text) && Date.now() < deadline) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            text += new TextDecoder().decode(chunk.value);
+        }
+        const endpoint = /data: (\/messages\?sessionId=\S+)/.exec(text)?.[1];
+        if (r.status !== 200 || !endpoint) { report("sse", false, `GET /sse: HTTP ${r.status}, no endpoint event`); return; }
+        // Legacy /sse: POST /messages carries no token and never reaches authenticate.
+        const send = async (body: unknown) => (await fetch(base + endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).status;
+        const statuses = [await send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "sse", version: "1" } } })];
+        await send({ jsonrpc: "2.0", method: "notifications/initialized" });
+        for (let i = 0; i < 14; i++) { statuses.push(await send({ jsonrpc: "2.0", id: 10 + i, method: "tools/list" })); await sleep(450); }
+        const idleReaped = /Closed \d+ MCP sessions? idle/.test(server.logs);
+        // The exemption removes the reaper as this session's bound, so its GET
+        // closing must end it: the next POST is refused and it leaves the list.
+        ctrl.abort();
+        await sleep(300);
+        const afterClose = await send({ jsonrpc: "2.0", id: 99, method: "tools/list" });
+        // Control: a streamable-HTTP session idle for the same span is still
+        // reaped, and the reap line counts what is left open (want 0).
+        const idle = new Session(server.url);
+        await idle.init();
+        await sleep(5000);
+        const idleStatus = (await idle.callRaw("read_note", { path: "k8s-moo/n0.md" })).status;
+        const reapLine = /Closed \d+ MCP sessions? idle[^\n]*/.exec(server.logs)?.[0] ?? "none";
+        const ok = statuses.every((x) => x === 202) && !idleReaped && afterClose === 400 && idleStatus === 404 && /\(0 open\)/.test(reapLine);
+        report("sse", ok, `active /sse session, a POST /messages every 450 ms for 6.3 s, timeout 2 s: ${statuses.join(",")} (want all 202; 400 = reaped); idle-reap log line during it: ${idleReaped}; POST after its GET closed: HTTP ${afterClose} (want 400); control: an idle /mcp session afterwards answers HTTP ${idleStatus} (want 404), reap line "${reapLine}" (want 0 open)`);
+    } finally {
+        ctrl.abort();
+        await stopServer(server);
+    }
+}
+
+await sseScenario(9909);
+await junkStreamScenario(9910);
 await isolationScenario(9905);
 await regetsScenario(9906);
 await unauthTouchScenario(9907);

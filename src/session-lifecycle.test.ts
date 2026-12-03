@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, type ReapableSession } from "./session-lifecycle.js";
+// Namespace import for the newer helper, so this file still loads (and each
+// test fails on its own) against a build that predates it.
+import * as lifecycle from "./session-lifecycle.js";
 
 const msg = (id: number, text = "x") => ({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });
 
@@ -101,6 +104,21 @@ describe("BoundedEventStore", () => {
             assert.equal(await view.replayEventsAfter(bogus, { send: async () => { sent++; } }), "", bogus);
         }
         assert.equal(sent, 0);
+    });
+
+    it("names no stream the session has nothing stored on, whatever the id's stream part says", async () => {
+        // The SDK maps the resumed response under the returned id and never
+        // unmaps it: a client-chosen stream part returned as-is grew that map
+        // by one entry per GET (N1, round 3).
+        const view = new BoundedEventStore({ maxEvents: 10, maxBytes: 1 << 20 }).forSession();
+        const real = await view.storeEvent("3f0c2a4e-1111-4222-8333-444455556666", msg(1));
+        const key = real.split("_").at(-2)!;
+        let sent = 0;
+        for (const forged of [`junk123_${key}_0000000001`, `9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d_${key}_0000000001`]) {
+            assert.equal(await view.replayEventsAfter(forged, { send: async () => { sent++; } }), "", forged);
+        }
+        assert.equal(sent, 0);
+        assert.equal(await view.replayEventsAfter(real, { send: async () => {} }), "3f0c2a4e-1111-4222-8333-444455556666", "positive control: its own stored stream");
     });
 
     it("has no getStreamIdForEventId, so the SDK skips its never-cleared 409 conflict check", () => {
@@ -224,6 +242,39 @@ describe("SessionReaper", () => {
         now = 10_000_000;
         assert.deepEqual(await reaper.sweep(), { idle: 0, uninitialized: 0 }, "idleMs Infinity never closes an initialized session");
         assert.equal(reaper.tracked, 1);
+    });
+
+    it("never closes an idle-exempt session (legacy /sse) for being idle, but still closes an id-less one", async () => {
+        let now = 0;
+        const closed: string[] = [];
+        const sse = {};
+        const rejected = {};
+        const plain = {};
+        const listed = new Set<object>([sse, rejected, plain]);
+        const sessions = (): ReapableSession[] => [...listed].map((ref) => {
+            const name = ref === sse ? "sse" : ref === rejected ? "rejected" : "plain";
+            return {
+                ref,
+                sessionId: ref === rejected ? undefined : name,
+                idleExempt: ref !== plain,
+                close: async () => { closed.push(name); listed.delete(ref); },
+            };
+        });
+        const reaper = new SessionReaper({ idleMs: 1000, pendingGraceMs: 500, sessions, now: () => now });
+        await reaper.sweep();
+        now = 10_000;
+        assert.deepEqual(await reaper.sweep(), { idle: 1, uninitialized: 1 });
+        assert.deepEqual(closed.sort(), ["plain", "rejected"], "the exempt flag does not shield an id-less session");
+        now = 100_000;
+        assert.deepEqual(await reaper.sweep(), { idle: 0, uninitialized: 0 });
+        assert.deepEqual([...listed], [sse]);
+        assert.equal(reaper.tracked, 0, "an exempt session is not tracked");
+    });
+
+    it("recognises the streamable-HTTP transport by the shape it binds the event store to", () => {
+        assert.equal(lifecycle.isStreamableHttpTransport?.({ _webStandardTransport: { _eventStore: undefined } }), true);
+        assert.equal(lifecycle.isStreamableHttpTransport?.({ _endpoint: "/messages", handlePostMessage() {} }), false, "SSEServerTransport");
+        assert.equal(lifecycle.isStreamableHttpTransport?.(undefined), false);
     });
 
     it("forgets an id-less session that disappeared on its own", async () => {
