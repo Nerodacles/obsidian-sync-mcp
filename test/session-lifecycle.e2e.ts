@@ -21,6 +21,20 @@
  *              Last-Event-ID) using the priming event id of an earlier
  *              response, after enough traffic to evict that event from the
  *              bounded store: the reconnect still gets 200 (not 400).
+ *   isolation  two sessions share the store and the SDK's "_GET_stream" id:
+ *              B's GET reconnect with its own Last-Event-ID replays B's own
+ *              missed roots/list#2 (positive control) and nothing of A's.
+ *   regets     three GET reconnects with Last-Event-ID and then a plain GET
+ *              on one session, each after the previous one dropped: all 200
+ *              (they went 200/409/409 while the store exposed
+ *              getStreamIdForEventId).
+ *   rejected   300 initialize requests the transport rejects (406, Accept
+ *              without text/event-stream) leave sessions with no id; with
+ *              MCP_SESSION_IDLE_TIMEOUT_SECONDS=2 they are all closed and the
+ *              heap after GC grows by less than 2 MiB (about 26 KiB each when
+ *              they leaked).
+ *   unauth     requests that fail authentication but carry a valid session
+ *              id do not keep that session open: it is reaped (404).
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -112,9 +126,12 @@ class Session {
         if (this.sid) h["Mcp-Session-Id"] = this.sid;
         return h;
     }
-    async init(): Promise<void> {
-        const r = await this.post({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: this.protocol, capabilities: {}, clientInfo: { name: "vault-feeder", version: "1" } } });
+    async initialize(capabilities: Record<string, unknown> = {}): Promise<void> {
+        const r = await this.post({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: this.protocol, capabilities, clientInfo: { name: "vault-feeder", version: "1" } } });
         if (r.status !== 200) throw new Error(`initialize: HTTP ${r.status}`);
+    }
+    async init(capabilities: Record<string, unknown> = {}): Promise<void> {
+        await this.initialize(capabilities);
         await this.post({ jsonrpc: "2.0", method: "notifications/initialized" });
     }
     async initAnd<T>(fn: (s: Session) => Promise<T>): Promise<T> {
@@ -251,6 +268,159 @@ async function resumeScenario(port: number): Promise<void> {
     }
 }
 
+type GetResult = { status: number; ids: string[]; messages: Array<Record<string, unknown>>; body: string };
+
+/** Open the standalone GET stream; once the headers are in, `read(ms)` reads it for `ms` and drops it. */
+async function openGet(s: Session, url: string, lastEventId?: string): Promise<{ status: number; read: (ms: number) => Promise<GetResult> }> {
+    const ctrl = new AbortController();
+    const headers = { ...s.headers(), Accept: "text/event-stream", ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}) };
+    const r = await fetch(url, { method: "GET", headers, signal: ctrl.signal });
+    if (r.status !== 200) {
+        const body = await r.text();
+        return { status: r.status, read: async () => ({ status: r.status, ids: [], messages: [], body }) };
+    }
+    return {
+        status: r.status,
+        read: async (ms) => {
+            let text = "";
+            const reader = r.body!.getReader();
+            const deadline = Date.now() + ms;
+            // One read in flight at a time: a read that lost the race to the
+            // timer still resolves later, and its chunk must not be dropped.
+            let pending: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
+            while (Date.now() < deadline) {
+                pending ??= reader.read();
+                const chunk = await Promise.race([pending, sleep(100).then(() => null)]);
+                if (!chunk) continue;
+                pending = undefined;
+                if (chunk.done) break;
+                text += new TextDecoder().decode(chunk.value);
+            }
+            ctrl.abort();
+            await reader.cancel().catch(() => {});
+            const ids = [...text.matchAll(/^id: (.+)$/gm)].map((m) => m[1]);
+            const messages = [...text.matchAll(/^data: (.+)$/gm)].map((m) => JSON.parse(m[1]) as Record<string, unknown>);
+            return { status: r.status, ids, messages, body: "" };
+        },
+    };
+}
+
+async function readGetStream(s: Session, url: string, ms: number, lastEventId?: string): Promise<GetResult> {
+    return (await openGet(s, url, lastEventId)).read(ms);
+}
+
+const ROOTS = { roots: { listChanged: true } };
+
+const ROOTS_CHANGED = { jsonrpc: "2.0", method: "notifications/roots/list_changed" };
+
+/**
+ * Initialize with roots, then receive one server-initiated message live on the
+ * GET stream: FastMCP answers notifications/roots/list_changed with a
+ * roots/list request on the standalone stream (roots/list#1; #0 went out at
+ * connect, on its own timer, before any GET was open). Returns its event id.
+ */
+async function initWithLiveGet(s: Session, url: string): Promise<string | undefined> {
+    await s.init(ROOTS);
+    await sleep(1500);
+    const live = await openGet(s, url);
+    const reading = live.read(1000);
+    await s.post(ROOTS_CHANGED);
+    const got = await reading;
+    return got.messages.some((m) => m.method === "roots/list" && m.id === 1) ? got.ids.at(-1) : undefined;
+}
+
+async function isolationScenario(port: number): Promise<void> {
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    try {
+        const b = new Session(server.url);
+        const last = await initWithLiveGet(b, server.url);
+        if (!last) { report("isolation", false, "B's live GET carried no event"); return; }
+        // B's GET stream is down. B's roots change again: the server's
+        // roots/list#2 goes to B's standalone stream, stored only.
+        await b.post(ROOTS_CHANGED);
+        // A, another client, gets its own roots/list#0 and #1 on its own standalone stream.
+        const a = new Session(server.url);
+        await a.init(ROOTS);
+        await a.post(ROOTS_CHANGED);
+        await sleep(1500);
+        const re = await readGetStream(b, server.url, 1000, last);
+        const got = re.messages.map((m) => `${m.method}#${m.id}`);
+        const ok = re.status === 200 && got.length === 1 && got[0] === "roots/list#2";
+        report("isolation", ok, `B reconnect with its own Last-Event-ID: HTTP ${re.status}, replayed ${JSON.stringify(got)} (want exactly ["roots/list#2"], B's own missed request; A's roots/list#0 and #1 must not appear)`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+async function regetsScenario(port: number): Promise<void> {
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    try {
+        const b = new Session(server.url);
+        const last = await initWithLiveGet(b, server.url);
+        if (!last) { report("regets", false, "the live GET carried no event"); return; }
+        const statuses: number[] = [];
+        for (let i = 0; i < 3; i++) statuses.push((await readGetStream(b, server.url, 500, last)).status);
+        statuses.push((await readGetStream(b, server.url, 500)).status);
+        report("regets", statuses.every((x) => x === 200), `3 reconnects with Last-Event-ID then a plain GET: ${statuses.join("/")} (want 200/200/200/200)`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+async function rejectedInitScenario(port: number): Promise<void> {
+    const N = 300;
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "2" });
+    try {
+        const init = { jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bad", version: "1" } } };
+        await sleep(3000);
+        const before = await heapMiB(server);
+        const statuses: Record<number, number> = {};
+        for (let i = 0; i < N; i++) {
+            const r = await fetch(server.url, {
+                method: "POST",
+                headers: { Authorization: `Bearer ${AUTH}`, "Content-Type": "application/json", Accept: "application/json", "MCP-Protocol-Version": "2025-06-18" },
+                body: JSON.stringify(init),
+            });
+            await r.text();
+            statuses[r.status] = (statuses[r.status] ?? 0) + 1;
+        }
+        await sleep(8000);
+        const after = await heapMiB(server);
+        const closed = [...server.logs.matchAll(/Closed (\d+) MCP sessions? whose initialize was rejected/g)].reduce((n, m) => n + Number(m[1]), 0);
+        const growth = after - before;
+        report("rejected", statuses[406] === N && closed >= N && growth < 2, `${N} rejected initialize ${JSON.stringify(statuses)}; closed ${closed} id-less sessions (want >= ${N}); heap after GC ${before.toFixed(1)} -> ${after.toFixed(1)} MiB (+${growth.toFixed(2)}, limit 2)`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+async function unauthTouchScenario(port: number): Promise<void> {
+    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "2" });
+    try {
+        const s = new Session(server.url);
+        await s.init();
+        const bad: number[] = [];
+        for (let i = 0; i < 12; i++) {
+            const r = await fetch(server.url, {
+                method: "POST",
+                headers: { Authorization: "Bearer wrong", "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18", "Mcp-Session-Id": s.sid },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list" }),
+            });
+            await r.text();
+            bad.push(r.status);
+            await sleep(450);
+        }
+        const status = (await s.callRaw("read_note", { path: "k8s-moo/n0.md" })).status;
+        report("unauth", bad.every((x) => x === 401) && status === 404, `12 unauthenticated POSTs with the session id over 5.4 s: ${[...new Set(bad)].join(",")}; then an authenticated call: HTTP ${status} (want 404: the session was reaped)`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+await isolationScenario(9905);
+await regetsScenario(9906);
+await unauthTouchScenario(9907);
+await rejectedInitScenario(9908);
 await resumeScenario(9904);
 await growthScenario("abandoned", 9901, false);
 await growthScenario("one-session", 9902, true);

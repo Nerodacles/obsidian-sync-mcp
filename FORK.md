@@ -17,9 +17,15 @@
 | `query_notes`: filter by frontmatter with an exact total and a keyset cursor | `query-notes-v014` | not proposed yet |
 | `READ_FOLDERS`: a server-wide read scope; everything outside it reads as missing and can't be written | `read-scope-v014` | not proposed yet |
 | `rename_note` (links rewritten at the revision they were read) and `delete_note` turning links to the deleted note into plain text | `rename-checked-v014` (contains `rename-note-v014` and `delete-unlink-v014`) | not proposed yet |
-| Bounded session memory: idle sessions closed after `MCP_SESSION_IDLE_TIMEOUT_SECONDS` (default 1 h), and one shared, capped event store instead of mcp-proxy's unbounded store per session (`src/session-lifecycle.ts`, `test:session-lifecycle`) | `fix/heap-leak-feeder-sessions` | not proposed yet |
+| Bounded session memory: idle sessions closed after `MCP_SESSION_IDLE_TIMEOUT_SECONDS` (default 1 h), sessions whose `initialize` was rejected closed after a grace period, and one capped event store shared by all sessions instead of mcp-proxy's unbounded store per session, each session reading and writing it through its own view (`src/session-lifecycle.ts`, `test:session-lifecycle`; limits below) | `fix/heap-leak-feeder-sessions` | not proposed yet |
 
 Authentication and write permissions are upstream's: one `MCP_AUTH_TOKEN` and the server-wide `WRITE_FOLDERS`. The read scope (`READ_FOLDERS`) is server-wide too.
+
+## Session lifecycle limits
+
+- Activity is an authenticated `POST`: mcp-proxy does not authenticate `GET`, so an open `GET` stream does not keep its session alive, and a tool call that runs longer than `MCP_SESSION_IDLE_TIMEOUT_SECONDS` is cut when the reaper closes its session. At the default 3600 s that is accepted; in-flight requests are not tracked.
+- Each session's view is bound by replacing a private field of the SDK transport (`_webStandardTransport._eventStore`) in FastMCP's `connect` event. If an SDK update changes that shape, the binding fails closed: the server logs one warning and that session stores nothing and resumes nothing (no memory growth, no other session's messages).
+- A resumed standalone `GET` stream (`Last-Event-ID` with a `_GET_stream_...` id) gets the messages its session missed, but later server-initiated messages are not written to it; they are stored, and the next reconnect replays them. mcp-proxy's own store resumed that stream with nothing at all. Writing them live would need the SDK to unmap a resumed stream when its client leaves; it does not, and a stale mapping made every later `GET` of the session 409.
 
 ## Kept on branches, not in main
 

@@ -1,78 +1,142 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { BoundedEventStore, SessionReaper, type ReapableSession } from "./session-lifecycle.js";
+import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, type ReapableSession } from "./session-lifecycle.js";
 
 const msg = (id: number, text = "x") => ({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });
 
 describe("BoundedEventStore", () => {
     it("caps the number of events, evicting the oldest", async () => {
-        const store = new BoundedEventStore({ maxEvents: 3, maxBytes: 1 << 20 });
+        const pool = new BoundedEventStore({ maxEvents: 3, maxBytes: 1 << 20 });
+        const view = pool.forSession();
         const ids: string[] = [];
-        for (let i = 0; i < 10; i++) ids.push(await store.storeEvent("s", msg(i)));
-        assert.equal(store.size, 3);
+        for (let i = 0; i < 10; i++) ids.push(await view.storeEvent("s", msg(i)));
+        assert.equal(pool.size, 3);
         const sent: string[] = [];
-        await store.replayEventsAfter(ids[0], { send: async (id) => { sent.push(id); } });
+        await view.replayEventsAfter(ids[0], { send: async (id) => { sent.push(id); } });
         assert.deepEqual(sent, ids.slice(7));
     });
 
-    it("caps the approximate bytes, evicting the oldest", async () => {
-        const store = new BoundedEventStore({ maxEvents: 1000, maxBytes: 10_000 });
-        for (let i = 0; i < 50; i++) await store.storeEvent("s", msg(i, "y".repeat(1000)));
-        assert.ok(store.bytes <= 10_000, `bytes ${store.bytes}`);
-        assert.ok(store.size >= 9 && store.size <= 10, `size ${store.size}`);
+    it("caps the UTF-8 bytes, evicting the oldest", async () => {
+        const pool = new BoundedEventStore({ maxEvents: 1000, maxBytes: 10_000 });
+        const view = pool.forSession();
+        for (let i = 0; i < 50; i++) await view.storeEvent("s", msg(i, "y".repeat(1000)));
+        assert.ok(pool.bytes <= 10_000, `bytes ${pool.bytes}`);
+        assert.ok(pool.size >= 9 && pool.size <= 10, `size ${pool.size}`);
+    });
+
+    it("counts multibyte text in UTF-8 bytes, not UTF-16 code units", async () => {
+        const pool = new BoundedEventStore({ maxEvents: 1000, maxBytes: 1 << 20 });
+        const text = "\u00f1".repeat(100) + "\u{1F600}".repeat(100); // 2 bytes each, 4 bytes (2 code units) each
+        const message = msg(1, text);
+        await pool.forSession().storeEvent("s", message);
+        assert.equal(pool.bytes, Buffer.byteLength(JSON.stringify(message), "utf8"));
+        assert.equal(pool.bytes - JSON.stringify(message).length, 100 + 200, "100 x (2-1) + 100 x (4-2) more than .length");
     });
 
     it("never keeps a single event larger than the byte cap", async () => {
-        const store = new BoundedEventStore({ maxEvents: 10, maxBytes: 100 });
-        await store.storeEvent("s", msg(1));
-        const big = await store.storeEvent("s", msg(2, "z".repeat(500)));
-        assert.equal(store.size, 1, "the small event is not evicted by a refused big one");
+        const pool = new BoundedEventStore({ maxEvents: 10, maxBytes: 100 });
+        const view = pool.forSession();
+        await view.storeEvent("s", msg(1));
+        const big = await view.storeEvent("s", msg(2, "z".repeat(500)));
+        assert.equal(pool.size, 1, "the small event is not evicted by a refused big one");
         let sent = 0;
-        await store.replayEventsAfter(big, { send: async () => { sent++; } });
+        await view.replayEventsAfter(big, { send: async () => { sent++; } });
         assert.equal(sent, 0);
     });
 
     it("replays only later events of the same stream", async () => {
-        const store = new BoundedEventStore({ maxEvents: 100, maxBytes: 1 << 20 });
-        const a1 = await store.storeEvent("a", msg(1));
-        await store.storeEvent("b", msg(2));
-        const a3 = await store.storeEvent("a", msg(3));
-        const a4 = await store.storeEvent("a", msg(4));
+        const view = new BoundedEventStore({ maxEvents: 100, maxBytes: 1 << 20 }).forSession();
+        const a1 = await view.storeEvent("a", msg(1));
+        await view.storeEvent("b", msg(2));
+        const a3 = await view.storeEvent("a", msg(3));
+        const a4 = await view.storeEvent("a", msg(4));
         const sent: string[] = [];
-        const stream = await store.replayEventsAfter(a1, { send: async (id) => { sent.push(id); } });
+        const stream = await view.replayEventsAfter(a1, { send: async (id) => { sent.push(id); } });
         assert.equal(stream, "a");
         assert.deepEqual(sent, [a3, a4]);
     });
 
-    it("an evicted id still names its stream and replays what is left of it", async () => {
-        const store = new BoundedEventStore({ maxEvents: 2, maxBytes: 1 << 20 });
-        const first = await store.storeEvent("_GET_stream", msg(1));
-        await store.storeEvent("_GET_stream", msg(2));
-        await store.storeEvent("other", msg(3));
-        const a4 = await store.storeEvent("_GET_stream", msg(4));
-        assert.equal(store.size, 2);
-        assert.equal(await store.getStreamIdForEventId(first), "_GET_stream");
+    it("replays a session only its own events, even on the shared standalone stream id", async () => {
+        const pool = new BoundedEventStore({ maxEvents: 100, maxBytes: 1 << 20 });
+        const a = pool.forSession();
+        const b = pool.forSession();
+        const b1 = await b.storeEvent("_GET_stream", msg(1, "b-first"));
+        await a.storeEvent("_GET_stream", msg(2, "a-private"));
+        const b3 = await b.storeEvent("_GET_stream", msg(3, "b-missed"));
+        const sentB: string[] = [];
+        await b.replayEventsAfter(b1, { send: async (id, m) => { sentB.push(id); assert.doesNotMatch(JSON.stringify(m), /a-private/); } });
+        assert.deepEqual(sentB, [b3], "positive control: B gets its own missed event, and only that");
+        let sentA = 0;
+        assert.equal(await a.replayEventsAfter(b1, { send: async () => { sentA++; } }), "", "A presenting B's id is treated as unknown");
+        assert.equal(sentA, 0);
+    });
+
+    it("answers a resumed standalone stream with an empty stream id, a POST stream with its own", async () => {
+        const view = new BoundedEventStore({ maxEvents: 100, maxBytes: 1 << 20 }).forSession();
+        const g = await view.storeEvent("_GET_stream", msg(1));
+        const p = await view.storeEvent("3f0c2a4e-uuid", msg(2));
+        assert.equal(await view.replayEventsAfter(g, { send: async () => {} }), "", "a stale '_GET_stream' mapping would 409 every later plain GET");
+        assert.equal(await view.replayEventsAfter(p, { send: async () => {} }), "3f0c2a4e-uuid");
+    });
+
+    it("an evicted id still resolves to its stream and replays what is left of it", async () => {
+        const pool = new BoundedEventStore({ maxEvents: 2, maxBytes: 1 << 20 });
+        const view = pool.forSession();
+        const first = await view.storeEvent("post-stream", msg(1));
+        await view.storeEvent("post-stream", msg(2));
+        await view.storeEvent("other", msg(3));
+        const a4 = await view.storeEvent("post-stream", msg(4));
+        assert.equal(pool.size, 2);
         const sent: string[] = [];
-        assert.equal(await store.replayEventsAfter(first, { send: async (id) => { sent.push(id); } }), "_GET_stream");
+        assert.equal(await view.replayEventsAfter(first, { send: async (id) => { sent.push(id); } }), "post-stream");
         assert.deepEqual(sent, [a4], "the evicted msg 2 is gone; msg 4 is replayed");
     });
 
     it("refuses ids it never issued", async () => {
-        const store = new BoundedEventStore({ maxEvents: 10, maxBytes: 1 << 20 });
-        await store.storeEvent("a", msg(1));
+        const view = new BoundedEventStore({ maxEvents: 10, maxBytes: 1 << 20 }).forSession();
+        const real = await view.storeEvent("a", msg(1));
+        const key = real.split("_")[1];
         let sent = 0;
-        for (const bogus of ["nope", "a_", "_0000000001", "a_zzzzzzzzzz", "a_00000000001", "a_0000000000"]) {
-            assert.equal(await store.getStreamIdForEventId(bogus), undefined, bogus);
-            assert.equal(await store.replayEventsAfter(bogus, { send: async () => { sent++; } }), "", bogus);
+        for (const bogus of ["nope", "a_", "_0000000001", `a_${key}_zzzzzzzzzz`, `a_${key}_00000000001`, `a_${key}_0000000000`, "a_0000000001", "_GET_stream_0000000001"]) {
+            assert.equal(await view.replayEventsAfter(bogus, { send: async () => { sent++; } }), "", bogus);
         }
         assert.equal(sent, 0);
+    });
+
+    it("has no getStreamIdForEventId, so the SDK skips its never-cleared 409 conflict check", () => {
+        const view = new BoundedEventStore({ maxEvents: 10, maxBytes: 1 << 20 }).forSession();
+        assert.equal("getStreamIdForEventId" in view, false);
+        assert.equal("getStreamIdForEventId" in new UnboundEventStore(), false);
+    });
+});
+
+describe("UnboundEventStore and bindSessionEventStore", () => {
+    it("the unbound store keeps nothing, issues no ids, and reports its use", async () => {
+        let uses = 0;
+        const unbound = new UnboundEventStore(() => { uses++; });
+        assert.equal(await unbound.storeEvent(), "");
+        assert.equal(await unbound.replayEventsAfter(), "");
+        assert.equal(uses, 2);
+    });
+
+    it("binds a view only into the expected transport shape holding the unbound store", () => {
+        const unbound = new UnboundEventStore();
+        const view = new BoundedEventStore({ maxEvents: 10, maxBytes: 1 << 20 }).forSession();
+        const transport = { _webStandardTransport: { _eventStore: unbound as unknown } };
+        assert.equal(bindSessionEventStore(transport, unbound, view), true);
+        assert.equal(transport._webStandardTransport._eventStore, view);
+        assert.equal(bindSessionEventStore(transport, unbound, view), false, "already bound: not rebound");
+        assert.equal(bindSessionEventStore({ _eventStore: unbound }, unbound, view), false, "other shape");
+        assert.equal(bindSessionEventStore(undefined, unbound, view), false);
     });
 });
 
 function fakeSessions(ids: string[]) {
     const open = new Set(ids);
     const closed: string[] = [];
+    const refs = new Map<string, object>();
     const sessions = (): ReapableSession[] => [...open].map((id) => ({
+        ref: refs.get(id) ?? refs.set(id, {}).get(id)!,
         sessionId: id,
         close: async () => { open.delete(id); closed.push(id); },
     }));
@@ -83,23 +147,23 @@ describe("SessionReaper", () => {
     it("closes a session idle past the timeout and keeps an active one", async () => {
         let now = 0;
         const { open, closed, sessions } = fakeSessions(["idle", "busy"]);
-        const reaper = new SessionReaper({ idleMs: 1000, sessions, now: () => now });
-        assert.equal(await reaper.sweep(), 0, "first sighting starts the clock");
+        const reaper = new SessionReaper({ idleMs: 1000, pendingGraceMs: 500, sessions, now: () => now });
+        assert.deepEqual(await reaper.sweep(), { idle: 0, uninitialized: 0 }, "first sighting starts the clock");
         now = 900;
         reaper.touch("busy");
         now = 1500;
-        assert.equal(await reaper.sweep(), 1);
+        assert.equal((await reaper.sweep()).idle, 1);
         assert.deepEqual(closed, ["idle"]);
         assert.deepEqual([...open], ["busy"]);
         now = 2000;
-        assert.equal(await reaper.sweep(), 1, "busy goes idle once its touches stop");
+        assert.equal((await reaper.sweep()).idle, 1, "busy goes idle once its touches stop");
         assert.equal(open.size, 0);
         assert.equal(reaper.tracked, 0);
     });
 
     it("does not track ids it never saw as a session", async () => {
         const { sessions } = fakeSessions([]);
-        const reaper = new SessionReaper({ idleMs: 1000, sessions, now: () => 0 });
+        const reaper = new SessionReaper({ idleMs: 1000, pendingGraceMs: 500, sessions, now: () => 0 });
         for (let i = 0; i < 100; i++) reaper.touch(`bogus-${i}`);
         reaper.touch(undefined);
         reaper.touch(["x", "y"]);
@@ -109,7 +173,7 @@ describe("SessionReaper", () => {
     it("forgets sessions that closed on their own (client DELETE)", async () => {
         let now = 0;
         const { open, sessions } = fakeSessions(["a", "b"]);
-        const reaper = new SessionReaper({ idleMs: 1000, sessions, now: () => now });
+        const reaper = new SessionReaper({ idleMs: 1000, pendingGraceMs: 500, sessions, now: () => now });
         await reaper.sweep();
         assert.equal(reaper.tracked, 2);
         open.delete("a");
@@ -118,22 +182,60 @@ describe("SessionReaper", () => {
         assert.equal(reaper.tracked, 1);
     });
 
-    it("skips sessions without an id yet and survives a failing close", async () => {
+    it("survives a failing close and retries after another idle period", async () => {
         let now = 0;
         let attempts = 0;
+        const flaky = {};
         const sessions = (): ReapableSession[] => [
-            { sessionId: undefined, close: async () => { throw new Error("must not be closed"); } },
-            { sessionId: "flaky", close: async () => { attempts++; throw new Error("close failed"); } },
+            { ref: flaky, sessionId: "flaky", close: async () => { attempts++; throw new Error("close failed"); } },
         ];
-        const reaper = new SessionReaper({ idleMs: 1000, sessions, now: () => now });
+        const reaper = new SessionReaper({ idleMs: 1000, pendingGraceMs: 500, sessions, now: () => now });
         await reaper.sweep();
         now = 2000;
-        assert.equal(await reaper.sweep(), 1);
+        assert.equal((await reaper.sweep()).idle, 1);
         assert.equal(attempts, 1);
         now = 2500;
-        assert.equal(await reaper.sweep(), 0, "a failed close restarts its idle clock");
+        assert.equal((await reaper.sweep()).idle, 0, "a failed close restarts its idle clock");
         now = 4000;
-        assert.equal(await reaper.sweep(), 1);
+        assert.equal((await reaper.sweep()).idle, 1);
         assert.equal(attempts, 2);
+    });
+
+    it("closes a session that never got an id after the grace period, not before", async () => {
+        let now = 0;
+        const listed = new Set<object>();
+        const rejected = {};
+        const initializing = {};
+        let initializingId: string | undefined;
+        const closed: object[] = [];
+        const entry = (ref: object, id?: string): ReapableSession => ({ ref, sessionId: id, close: async () => { closed.push(ref); listed.delete(ref); } });
+        listed.add(rejected);
+        listed.add(initializing);
+        const sessions = () => [...listed].map((ref) => entry(ref, ref === initializing ? initializingId : undefined));
+        const reaper = new SessionReaper({ idleMs: Infinity, pendingGraceMs: 60_000, sessions, now: () => now });
+        assert.deepEqual(await reaper.sweep(), { idle: 0, uninitialized: 0 });
+        assert.equal(reaper.tracked, 2);
+        now = 30_000;
+        initializingId = "late-id"; // its initialize completed: tracked by id from now on
+        assert.deepEqual(await reaper.sweep(), { idle: 0, uninitialized: 0 });
+        now = 60_001;
+        assert.deepEqual(await reaper.sweep(), { idle: 0, uninitialized: 1 });
+        assert.deepEqual(closed, [rejected]);
+        now = 10_000_000;
+        assert.deepEqual(await reaper.sweep(), { idle: 0, uninitialized: 0 }, "idleMs Infinity never closes an initialized session");
+        assert.equal(reaper.tracked, 1);
+    });
+
+    it("forgets an id-less session that disappeared on its own", async () => {
+        let now = 0;
+        const listed = new Set<object>([{}, {}, {}]);
+        const sessions = () => [...listed].map((ref): ReapableSession => ({ ref, close: async () => { throw new Error("must not be closed"); } }));
+        const reaper = new SessionReaper({ idleMs: 1000, pendingGraceMs: 500, sessions, now: () => now });
+        await reaper.sweep();
+        assert.equal(reaper.tracked, 3);
+        listed.clear();
+        now = 10_000;
+        assert.deepEqual(await reaper.sweep(), { idle: 0, uninitialized: 0 });
+        assert.equal(reaper.tracked, 0);
     });
 });
