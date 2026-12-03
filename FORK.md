@@ -25,6 +25,7 @@ Authentication and write permissions are upstream's: one `MCP_AUTH_TOKEN` and th
 
 - Activity is an authenticated `POST`: mcp-proxy does not authenticate `GET`, so an open `GET` stream does not keep its session alive, and a tool call that runs longer than `MCP_SESSION_IDLE_TIMEOUT_SECONDS` is cut when the reaper closes its session. At the default 3600 s that is accepted; in-flight requests are not tracked.
 - Each session's view is bound by replacing a private field of the SDK transport (`_webStandardTransport._eventStore`) in FastMCP's `connect` event. If an SDK update changes that shape, the binding fails closed: the server logs one warning and that session stores nothing and resumes nothing (no memory growth, no other session's messages).
+- Closing a session whose `initialize` was rejected also removes it from `server.sessions`, which relies on FastMCP's `sessions` getter returning its live list (true in 3.34). If it ever returns a copy, those sessions are closed every grace period but stay listed; `test:session-lifecycle` (scenario `rejected`) catches that.
 - A resumed standalone `GET` stream (`Last-Event-ID` with a `_GET_stream_...` id) gets the messages its session missed, but later server-initiated messages are not written to it; they are stored, and the next reconnect replays them. mcp-proxy's own store resumed that stream with nothing at all. Writing them live would need the SDK to unmap a resumed stream when its client leaves; it does not, and a stale mapping made every later `GET` of the session 409.
 
 ## Kept on branches, not in main
