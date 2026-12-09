@@ -149,6 +149,20 @@ describe("UnboundEventStore and bindSessionEventStore", () => {
     });
 });
 
+describe("parseSessionIdleTimeout", () => {
+    it("is off (0) when unset or empty, so no session is closed for being idle unless asked", () => {
+        assert.equal(lifecycle.parseSessionIdleTimeout?.(undefined), 0);
+        assert.equal(lifecycle.parseSessionIdleTimeout?.(""), 0);
+        assert.equal(lifecycle.parseSessionIdleTimeout?.("  "), 0);
+    });
+
+    it("takes a non-negative integer and refuses anything else", () => {
+        assert.equal(lifecycle.parseSessionIdleTimeout?.("0"), 0);
+        assert.equal(lifecycle.parseSessionIdleTimeout?.("3600"), 3600);
+        for (const bad of ["-1", "1.5", "abc", "1e400"]) assert.throws(() => lifecycle.parseSessionIdleTimeout?.(bad), /non-negative integer/, bad);
+    });
+});
+
 function fakeSessions(ids: string[]) {
     const open = new Set(ids);
     const closed: string[] = [];
