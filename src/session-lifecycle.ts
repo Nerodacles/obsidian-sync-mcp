@@ -28,7 +28,7 @@
 //   gets 404 "Session not found". The spec tells clients to answer that by
 //   re-initializing, but not every client does (see parseSessionIdleTimeout).
 //
-// Known limits (also in FORK.md):
+// Known limits (also in the README, "MCP sessions"):
 // - Idle means "no authenticated POST": mcp-proxy does not authenticate GETs,
 //   and a tool call that runs longer than idleMs is cut when its session is
 //   reaped.
@@ -53,7 +53,7 @@ const STANDALONE_STREAM = "_GET_stream";
  * Deliberately without getStreamIdForEventId: when a store has it, the SDK
  * answers a Last-Event-ID reconnect with 409 while any earlier stream of that
  * id is still mapped, and the SDK never unmaps a resumed stream when its
- * client goes away, so every later reconnect of that session got 409.
+ * client goes away, so every later reconnect of that session would get 409.
  */
 export interface EventStoreLike {
     storeEvent(streamId: string, message: JsonRpcMessage): Promise<string>;
@@ -174,14 +174,14 @@ export class BoundedEventStore {
         // when the client resumes is written to the resumed stream.
         // The same never-unmapped entry is why a POST stream id is returned
         // only while this session still has an event of that stream stored:
-        // the id's stream part is whatever the client sent, so returning it
-        // as parsed let "junk<n>_<own key>_<issued seq>" add one mapping
-        // (about 2 KB) per GET for the session's lifetime, and a fresh
-        // UUID-shaped part does the same. Now a session can add a mapping
-        // only for a stream the server really opened for it (one per real
-        // POST stream it resumes; repeating an id reuses its entry), not one
-        // per GET. Cost: once every event of a stream is evicted, a response
-        // still pending on it is not written to the resumed stream.
+        // the id's stream part is whatever the client sent, and returning it
+        // as parsed would let "junk<n>_<own key>_<issued seq>" add one
+        // mapping (about 2 KB) per GET for the session's lifetime. This way
+        // a session can add a mapping only for a stream the server really
+        // opened for it (one per real POST stream it resumes; repeating an id
+        // reuses its entry), not one per GET. Cost: once every event of a
+        // stream is evicted, a response still pending on it is not written
+        // to the resumed stream.
         if (last.streamId === STANDALONE_STREAM || !streamStored) return "";
         return last.streamId;
     }
@@ -232,7 +232,7 @@ export function bindSessionEventStore(transport: unknown, unbound: EventStoreLik
  * authenticate, so the reaper never hears of its activity, and the session
  * ends by itself when its GET response closes. Same shape probe as
  * bindSessionEventStore, so an SDK change breaks both together; the
- * unbound-store warning is the tell (see FORK.md).
+ * unbound-store warning is the tell.
  */
 export function isStreamableHttpTransport(transport: unknown): boolean {
     const inner = (transport as { _webStandardTransport?: unknown } | undefined)?._webStandardTransport;

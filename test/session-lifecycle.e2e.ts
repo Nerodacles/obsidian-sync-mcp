@@ -3,12 +3,11 @@
  *
  * Run: npm run test:session-lifecycle   (builds first)
  *
- * Replays the vault-feeder pattern: a curl client that opens a session, makes
- * about 125 tool calls (mostly read_note) and exits WITHOUT the DELETE that
- * ends a session. Before the fix every such session stayed open forever and
- * mcp-proxy's per-session event store kept every response it sent, so the
- * heap grew by the bytes of every response (2 MiB per run at production note
- * sizes, until the 512 MiB pod died).
+ * Replays a scripted client (a cron job, a curl script) that opens a session,
+ * makes about 125 tool calls (mostly read_note) and exits WITHOUT the DELETE
+ * that ends a session. Without a bound, every such session stays open for the
+ * life of the process and mcp-proxy's per-session event store keeps every
+ * response it sent, so the heap grows by the bytes of every response.
  *
  * Scenarios (each prints PASS or FAIL; the run exits 1 on any FAIL):
  *   abandoned  20 abandoned sessions, idle timeout at its default (off):
@@ -33,8 +32,8 @@
  *              missed roots/list#2 (positive control) and nothing of A's.
  *   regets     three GET reconnects with Last-Event-ID and then a plain GET
  *              on one session, each after the previous one dropped: all 200
- *              (they went 200/409/409 while the store exposed
- *              getStreamIdForEventId).
+ *              (a store with getStreamIdForEventId turns on the SDK's
+ *              conflict check, which gives 200/409/409/409).
  *   rejected   300 initialize requests the transport rejects (406, Accept
  *              without text/event-stream) leave sessions with no id; with
  *              MCP_SESSION_IDLE_TIMEOUT_SECONDS=2 they are all closed and the
@@ -43,13 +42,13 @@
  *   unauth     requests that fail authentication but carry a valid session
  *              id do not keep that session open: it is reaped (404).
  *   sse        MCP_SESSION_IDLE_TIMEOUT_SECONDS=2: a legacy /sse session that
- *              POSTs to /messages every 450 ms stays open (all 202; it went
- *              400 after about 3.6 s while the reaper closed it); once its
+ *              POSTs to /messages every 450 ms stays open (all 202; 400
+ *              means the idle reaper closed it while busy); once its
  *              GET closes, its next POST is 400 and it leaves the list (an
  *              idle /mcp session is then reaped: 404, "0 open").
  *   junkstream 2000 GETs whose Last-Event-ID has the session's own key and an
  *              issued sequence but a made-up stream part: heap after GC grows
- *              by less than 2 MiB (about 2 KB each when each stayed mapped).
+ *              by less than 2 MiB (about 2 KB each if each stayed mapped).
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -65,9 +64,9 @@ const MAX_GROWTH_MIB = 3;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function noteBody(i: number, run: number): string {
-    // ~16 KB, the size of a mirrored repo doc.
+    // ~16 KB, a long note.
     const para = `Line about service ${i} in run ${run}. `.repeat(48);
-    return `---\ntype: tool\ntags: [k8s, topic${i % 5}]\n---\n# Note ${i}\n\n` + Array.from({ length: 10 }, () => para).join("\n\n") + "\n";
+    return `---\ntype: reference\ntags: [docs, topic${i % 5}]\n---\n# Note ${i}\n\n` + Array.from({ length: 10 }, () => para).join("\n\n") + "\n";
 }
 
 interface Server { proc: ChildProcess; logs: string; dir: string; url: string; probe: string }
@@ -76,10 +75,10 @@ interface Server { proc: ChildProcess; logs: string; dir: string; url: string; p
 async function startServer(port: number, env: Record<string, string>): Promise<Server> {
     const dir = await mkdtemp(join(tmpdir(), "session-e2e-"));
     const vaultPath = join(dir, "vault");
-    await mkdir(join(vaultPath, "k8s-moo"), { recursive: true });
-    await mkdir(join(vaultPath, "mocs"), { recursive: true });
-    for (let i = 0; i < NOTES; i++) await writeFile(join(vaultPath, "k8s-moo", `n${i}.md`), noteBody(i, 0));
-    for (let m = 0; m < 10; m++) await writeFile(join(vaultPath, "mocs", `m${m}.md`), noteBody(m, 0));
+    await mkdir(join(vaultPath, "notes"), { recursive: true });
+    await mkdir(join(vaultPath, "index"), { recursive: true });
+    for (let i = 0; i < NOTES; i++) await writeFile(join(vaultPath, "notes", `n${i}.md`), noteBody(i, 0));
+    for (let m = 0; m < 10; m++) await writeFile(join(vaultPath, "index", `m${m}.md`), noteBody(m, 0));
     const probe = join(dir, "heap.json");
     const inherited: Record<string, string | undefined> = { ...process.env };
     delete inherited.MCP_SESSION_IDLE_TIMEOUT_SECONDS;
@@ -103,7 +102,7 @@ async function startServer(port: number, env: Record<string, string>): Promise<S
             await s.init();
             await s.close();
             // The index is built in the background; list_notes needs it.
-            if (!(await new Session(server.url).initAnd((x) => x.call("list_notes", { folder: "k8s-moo", limit: 100000 }))).includes(" Index: ")) return server;
+            if (!(await new Session(server.url).initAnd((x) => x.call("list_notes", { folder: "notes", limit: 100000 }))).includes(" Index: ")) return server;
         } catch { /* not ready */ }
         await sleep(250);
     }
@@ -145,7 +144,7 @@ class Session {
         return h;
     }
     async initialize(capabilities: Record<string, unknown> = {}): Promise<void> {
-        const r = await this.post({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: this.protocol, capabilities, clientInfo: { name: "vault-feeder", version: "1" } } });
+        const r = await this.post({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: this.protocol, capabilities, clientInfo: { name: "scripted-client", version: "1" } } });
         if (r.status !== 200) throw new Error(`initialize: HTTP ${r.status}`);
     }
     async init(capabilities: Record<string, unknown> = {}): Promise<void> {
@@ -173,17 +172,17 @@ class Session {
     }
 }
 
-/** One vault-feeder run: list, read every note, write and read back four, list by tag and MOCs. */
-async function feederRun(s: Session, run: number): Promise<void> {
-    await s.call("list_notes", { folder: "k8s-moo", limit: 100000 });
-    for (let i = 0; i < NOTES; i++) await s.call("read_note", { path: `k8s-moo/n${i}.md` });
+/** One scripted-client run: list, read every note, write and read back four, list by tag and the index folder. */
+async function scriptedRun(s: Session, run: number): Promise<void> {
+    await s.call("list_notes", { folder: "notes", limit: 100000 });
+    for (let i = 0; i < NOTES; i++) await s.call("read_note", { path: `notes/n${i}.md` });
     for (let k = 0; k < 4; k++) {
         const i = (run * 4 + k) % NOTES;
-        await s.call("write_note", { path: `k8s-moo/n${i}.md`, content: noteBody(i, run) });
-        await s.call("read_note", { path: `k8s-moo/n${i}.md` });
+        await s.call("write_note", { path: `notes/n${i}.md`, content: noteBody(i, run) });
+        await s.call("read_note", { path: `notes/n${i}.md` });
     }
     for (let t = 0; t < 5; t++) await s.call("list_notes", { tag: `topic${t}`, limit: 100000 });
-    await s.call("list_notes", { folder: "mocs", limit: 100000 });
+    await s.call("list_notes", { folder: "index", limit: 100000 });
 }
 
 let failures = 0;
@@ -203,12 +202,12 @@ async function growthScenario(name: string, port: number, oneSession: boolean): 
             }
             const s = new Session(server.url);
             await s.init();
-            return s; // abandoned: no DELETE, like the feeder
+            return s; // abandoned: no DELETE, like a script that just exits
         };
         // Warm-up: JIT, caches, and a bounded store filling to its cap.
-        for (let r = 0; r < 10; r++) await feederRun(await session(), r);
+        for (let r = 0; r < 10; r++) await scriptedRun(await session(), r);
         const before = await heapMiB(server);
-        for (let r = 10; r < 10 + RUNS; r++) await feederRun(await session(), r);
+        for (let r = 10; r < 10 + RUNS; r++) await scriptedRun(await session(), r);
         const after = await heapMiB(server);
         const growth = after - before;
         report(name, growth < MAX_GROWTH_MIB, `heap after GC ${before.toFixed(1)} -> ${after.toFixed(1)} MiB over ${RUNS} runs (+${growth.toFixed(2)}, limit ${MAX_GROWTH_MIB})`);
@@ -254,19 +253,19 @@ async function reapScenario(port: number): Promise<void> {
     try {
         const idle = new Session(server.url);
         await idle.init();
-        await idle.call("read_note", { path: "k8s-moo/n0.md" });
+        await idle.call("read_note", { path: "notes/n0.md" });
         const busy = new Session(server.url);
         await busy.init();
         for (let i = 0; i < 10; i++) {
-            await busy.call("read_note", { path: "k8s-moo/n1.md" });
+            await busy.call("read_note", { path: "notes/n1.md" });
             await sleep(500);
         }
-        const idleStatus = (await idle.callRaw("read_note", { path: "k8s-moo/n0.md" })).status;
+        const idleStatus = (await idle.callRaw("read_note", { path: "notes/n0.md" })).status;
         let busyOk = true;
-        try { await busy.call("read_note", { path: "k8s-moo/n1.md" }); } catch { busyOk = false; }
+        try { await busy.call("read_note", { path: "notes/n1.md" }); } catch { busyOk = false; }
         const fresh = new Session(server.url);
         let freshOk = true;
-        try { await fresh.initAnd((s) => s.call("read_note", { path: "k8s-moo/n2.md" })); } catch { freshOk = false; }
+        try { await fresh.initAnd((s) => s.call("read_note", { path: "notes/n2.md" })); } catch { freshOk = false; }
         report("reaped", idleStatus === 404 && busyOk && freshOk, `idle session after 5 s: HTTP ${idleStatus} (want 404); active session still served: ${busyOk}; new session works: ${freshOk}`);
     } finally {
         await stopServer(server);
@@ -301,16 +300,16 @@ async function resumeScenario(port: number): Promise<void> {
         const s = new Session(server.url, "2025-11-25");
         await s.init();
         // On 2025-11-25 every POST response stream starts with a priming event
-        // whose id a client keeps for resumption; production reconnects use
+        // whose id a client keeps for resumption; most real reconnects use
         // ids of the standalone stream, which this server only fills with
         // notifications, but the store path is the same.
-        const primed = (await s.callRaw("read_note", { path: "k8s-moo/n0.md" })).text.match(/^id: (.+)$/m)?.[1];
+        const primed = (await s.callRaw("read_note", { path: "notes/n0.md" })).text.match(/^id: (.+)$/m)?.[1];
         if (!primed) {
             report("resume", false, "no priming event id on a 2025-11-25 POST response");
             return;
         }
         // Each call stores a priming event and a response: 1200 events > the 1000 cap.
-        for (let i = 0; i < 600; i++) await s.call("read_note", { path: `k8s-moo/n${i % NOTES}.md` });
+        for (let i = 0; i < 600; i++) await s.call("read_note", { path: `notes/n${i % NOTES}.md` });
         const again = await openGetStream(s, server.url, primed);
         report("resume", again.status === 200, `reconnect with an evicted Last-Event-ID: HTTP ${again.status}${again.body ? ` ${again.body.slice(0, 120)}` : ""} (want 200)`);
     } finally {
@@ -460,7 +459,7 @@ async function unauthTouchScenario(port: number): Promise<void> {
             bad.push(r.status);
             await sleep(450);
         }
-        const status = (await s.callRaw("read_note", { path: "k8s-moo/n0.md" })).status;
+        const status = (await s.callRaw("read_note", { path: "notes/n0.md" })).status;
         report("unauth", bad.every((x) => x === 401) && status === 404, `12 unauthenticated POSTs with the session id over 5.4 s: ${[...new Set(bad)].join(",")}; then an authenticated call: HTTP ${status} (want 404: the session was reaped)`);
     } finally {
         await stopServer(server);
@@ -527,7 +526,7 @@ async function sseScenario(port: number): Promise<void> {
         const idle = new Session(server.url);
         await idle.init();
         await sleep(5000);
-        const idleStatus = (await idle.callRaw("read_note", { path: "k8s-moo/n0.md" })).status;
+        const idleStatus = (await idle.callRaw("read_note", { path: "notes/n0.md" })).status;
         const reapLine = /Closed \d+ MCP sessions? idle[^\n]*/.exec(server.logs)?.[0] ?? "none";
         const ok = statuses.every((x) => x === 202) && !idleReaped && afterClose === 400 && idleStatus === 404 && /\(0 open\)/.test(reapLine);
         report("sse", ok, `active /sse session, a POST /messages every 450 ms for 6.3 s, timeout 2 s: ${statuses.join(",")} (want all 202; 400 = reaped); idle-reap log line during it: ${idleReaped}; POST after its GET closed: HTTP ${afterClose} (want 400); control: an idle /mcp session afterwards answers HTTP ${idleStatus} (want 404), reap line "${reapLine}" (want 0 open)`);

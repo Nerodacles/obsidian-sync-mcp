@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.2
+
+### Fixes
+- **Creating a file no longer replaces one another writer saved a moment earlier (CouchDB mode).** Creates (`overwrite: false`, `create`-mode writes, moves onto a new path) are now refused by CouchDB itself if the path was taken after the check, so this holds against Obsidian and other server instances, not only within one server (#88). Thanks @sall.
+
+## 0.15.1
+
+### Fixes
+- **Memory no longer grows with MCP sessions a client never closes.** Stored responses for stream resumption are capped at 8 MB across all sessions, and broken half-open sessions are cleaned up. Idle sessions can also be closed with `MCP_SESSION_IDLE_TIMEOUT_SECONDS` (off by default). Thanks @Nerodacles.
+- **Idle event streams get a `: keepalive` every 15 s** (`MCP_SSE_KEEPALIVE_SECONDS`, `0` = off), so clients such as Claude Code no longer drop and reopen the `GET /mcp` stream every few minutes (#84).
+- Dependency updates, including `cross-spawn` 7.1.2 for GHSA-ghv9-86vm-4v8m.
+
 ## 0.15.0
 
 ### Features

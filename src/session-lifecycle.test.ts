@@ -1,9 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, type ReapableSession } from "./session-lifecycle.js";
-// Namespace import for the newer helper, so this file still loads (and each
-// test fails on its own) against a build that predates it.
-import * as lifecycle from "./session-lifecycle.js";
+import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, isStreamableHttpTransport, parseSessionIdleTimeout, type ReapableSession } from "./session-lifecycle.js";
 
 const msg = (id: number, text = "x") => ({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });
 
@@ -108,8 +105,8 @@ describe("BoundedEventStore", () => {
 
     it("names no stream the session has nothing stored on, whatever the id's stream part says", async () => {
         // The SDK maps the resumed response under the returned id and never
-        // unmaps it: a client-chosen stream part returned as-is grew that map
-        // by one entry per GET (N1, round 3).
+        // unmaps it: a client-chosen stream part returned as-is would grow
+        // that map by one entry per GET.
         const view = new BoundedEventStore({ maxEvents: 10, maxBytes: 1 << 20 }).forSession();
         const real = await view.storeEvent("3f0c2a4e-1111-4222-8333-444455556666", msg(1));
         const key = real.split("_").at(-2)!;
@@ -188,15 +185,15 @@ describe("UnboundEventStore and bindSessionEventStore", () => {
 
 describe("parseSessionIdleTimeout", () => {
     it("is off (0) when unset or empty, so no session is closed for being idle unless asked", () => {
-        assert.equal(lifecycle.parseSessionIdleTimeout?.(undefined), 0);
-        assert.equal(lifecycle.parseSessionIdleTimeout?.(""), 0);
-        assert.equal(lifecycle.parseSessionIdleTimeout?.("  "), 0);
+        assert.equal(parseSessionIdleTimeout(undefined), 0);
+        assert.equal(parseSessionIdleTimeout(""), 0);
+        assert.equal(parseSessionIdleTimeout("  "), 0);
     });
 
     it("takes a non-negative integer and refuses anything else", () => {
-        assert.equal(lifecycle.parseSessionIdleTimeout?.("0"), 0);
-        assert.equal(lifecycle.parseSessionIdleTimeout?.("3600"), 3600);
-        for (const bad of ["-1", "1.5", "abc", "1e400"]) assert.throws(() => lifecycle.parseSessionIdleTimeout?.(bad), /non-negative integer/, bad);
+        assert.equal(parseSessionIdleTimeout("0"), 0);
+        assert.equal(parseSessionIdleTimeout("3600"), 3600);
+        for (const bad of ["-1", "1.5", "abc", "1e400"]) assert.throws(() => parseSessionIdleTimeout(bad), /non-negative integer/, bad);
     });
 });
 
@@ -323,9 +320,9 @@ describe("SessionReaper", () => {
     });
 
     it("recognises the streamable-HTTP transport by the shape it binds the event store to", () => {
-        assert.equal(lifecycle.isStreamableHttpTransport?.({ _webStandardTransport: { _eventStore: undefined } }), true);
-        assert.equal(lifecycle.isStreamableHttpTransport?.({ _endpoint: "/messages", handlePostMessage() {} }), false, "SSEServerTransport");
-        assert.equal(lifecycle.isStreamableHttpTransport?.(undefined), false);
+        assert.equal(isStreamableHttpTransport({ _webStandardTransport: { _eventStore: undefined } }), true);
+        assert.equal(isStreamableHttpTransport({ _endpoint: "/messages", handlePostMessage() {} }), false, "SSEServerTransport");
+        assert.equal(isStreamableHttpTransport(undefined), false);
     });
 
     it("forgets an id-less session that disappeared on its own", async () => {
