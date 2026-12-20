@@ -6,6 +6,7 @@ import { stat } from "fs/promises";
 import { setGlobalLogFunction, LEVEL_INFO } from "octagonal-wheels/common/logger";
 import { mountPasswordAuth, safeEqual } from "./auth.js";
 import { BearerGuard } from "./bearer-guard.js";
+import { UnlockedBearerGuard, parseBearerLockout } from "./bearer-lockout.js";
 import { SearchIndex, parseSearchExclude } from "./search.js";
 import { applyIndexChange, pruneGhosts } from "./index-sync.js";
 import { buildAllowedHosts, isHostAllowed, isOriginAllowed } from "./host-guard.js";
@@ -122,6 +123,15 @@ const MCP_SESSION_IDLE_TIMEOUT_SECONDS = (() => {
 const MCP_SSE_KEEPALIVE_SECONDS = (() => {
     try {
         return parseSseKeepAlive(process.env.MCP_SSE_KEEPALIVE_SECONDS);
+    } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+    }
+})();
+// Fork: `off` keeps wrong static Bearer tokens refused and logged but never locks the route (see bearer-lockout.ts).
+const MCP_BEARER_LOCKOUT = (() => {
+    try {
+        return parseBearerLockout(process.env.MCP_BEARER_LOCKOUT);
     } catch (err) {
         console.error((err as Error).message);
         process.exit(1);
@@ -513,7 +523,7 @@ import type { AuthHandle } from "./auth.js";
 let auth: AuthHandle | null = null;
 
 if (AUTH_TOKEN) {
-    const bearerGuard = new BearerGuard(AUTH_TOKEN);
+    const bearerGuard = MCP_BEARER_LOCKOUT ? new BearerGuard(AUTH_TOKEN) : new UnlockedBearerGuard(AUTH_TOKEN);
     serverOptions.authenticate = async (req: import("http").IncomingMessage) => {
         const header = req.headers["authorization"];
         // Accept OAuth-issued tokens (for Claude Web/Desktop/Mobile), even
@@ -548,6 +558,7 @@ if (AUTH_TOKEN) {
         throw new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": wwwAuthenticate } });
     };
     console.log("Auth enabled (password-gated OAuth).");
+    if (!MCP_BEARER_LOCKOUT) console.log("Static Bearer lockout is off (MCP_BEARER_LOCKOUT=off).");
 } else {
     // No token: enforce a Host-header allowlist so the "local only" precondition
     // actually holds. Without this, DNS rebinding lets any website the operator

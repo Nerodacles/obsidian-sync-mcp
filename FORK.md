@@ -18,8 +18,9 @@
 | `READ_FOLDERS`: a server-wide read scope; everything outside it reads as missing and can't be written | `read-scope-v014` | not proposed yet |
 | `rename_note` (links rewritten at the revision they were read) and `delete_note` turning links to the deleted note into plain text | `rename-checked-v014` (contains `rename-note-v014` and `delete-unlink-v014`) | not proposed yet |
 | Bounded session memory (`MCP_SESSION_IDLE_TIMEOUT_SECONDS`, the capped event store, closing sessions whose `initialize` was rejected) and `: keepalive` comments on idle event streams (`MCP_SSE_KEEPALIVE_SECONDS`) | none: upstream's code since v0.15.1 (#81, #84), no longer a fork feature; its limits are in the README, "MCP sessions" | upstream (#81, #84) |
+| `MCP_BEARER_LOCKOUT=off`: wrong static Bearer tokens are still refused and logged but never lock the route (default `on`, upstream's lockout). Its counter is one per process, shared by every static-token client, and a correct token never resets it, so with a long random token there is nothing to guess and the lockout only lets one stale client lock out every other one | none: `src/bearer-lockout.ts` wraps upstream's `bearer-guard.ts`, which stays untouched | not proposed |
 
-Authentication and write permissions are upstream's: one `MCP_AUTH_TOKEN` and the server-wide `WRITE_FOLDERS`. Since v0.15.3 wrong static Bearer tokens lock that route out for every static-token client of the server (5 failures, then 5 s doubling up to about 43 min, see SECURITY.md); with a 64-hex `MCP_AUTH_TOKEN` a stale 64-hex token counts too. The read scope (`READ_FOLDERS`) is server-wide too.
+Authentication and write permissions are upstream's: one `MCP_AUTH_TOKEN` and the server-wide `WRITE_FOLDERS`. Since v0.15.3 wrong static Bearer tokens lock that route out for every static-token client of the server (5 failures, then 5 s doubling up to about 43 min, see SECURITY.md); with a 64-hex `MCP_AUTH_TOKEN` a stale 64-hex token counts too. `MCP_BEARER_LOCKOUT=off` turns that lockout off (above). The read scope (`READ_FOLDERS`) is server-wide too.
 
 ## Kept on branches, not in main
 

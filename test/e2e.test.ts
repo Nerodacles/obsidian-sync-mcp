@@ -281,6 +281,41 @@ describe("E2E: lockout on the static Bearer route (GHSA-pvcr-c8hh-6qh3)", () => 
     });
 });
 
+describe("E2E: MCP_BEARER_LOCKOUT=off (fork)", () => {
+    const probe = (token: string) =>
+        fetch(BASE, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": `Bearer ${token}`, "mcp-session-id": "x" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        });
+
+    it("refuses and logs wrong static tokens but never locks the right one out", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", MCP_BEARER_LOCKOUT: "off" });
+        try {
+            assert.match(serverLogs, /Static Bearer lockout is off \(MCP_BEARER_LOCKOUT=off\)\./);
+            const responses: Response[] = [];
+            for (let i = 0; i < 12; i++) {
+                const wrong = await probe(`wrong-${i}`);
+                assert.equal(wrong.status, 401);
+                assert.equal(await wrong.text(), "Unauthorized");
+                responses.push(wrong);
+            }
+            // 404: authenticated, unknown session.
+            const right = await probe(AUTH);
+            assert.equal(right.status, 404);
+            responses.push(right);
+            assert.ok(responses.every((r) => r.headers.get("retry-after") === null), "no response carries Retry-After");
+
+            assert.match(serverLogs, /Auth: failed Bearer attempt 12 \(lockout off\)/);
+            assert.doesNotMatch(serverLogs, /Bearer lockout #/);
+        } finally {
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+});
+
 describe("E2E: keep-alive on idle event streams (#84)", () => {
     it("writes `: keepalive` on an idle GET /mcp stream", async () => {
         await stopServer();
