@@ -1,6 +1,6 @@
 # This fork
 
-`main` of this fork is upstream [es617/obsidian-sync-mcp](https://github.com/es617/obsidian-sync-mcp) at `032b673`, release v0.15.2 (brought in with merge commits) plus the features below (the CHANGELOG is upstream's; fork features are listed here only), each merged from its own branch with a merge commit, so each one can be rebased or dropped on its own when upstream moves. Everything not listed here is upstream's.
+`main` of this fork is upstream [es617/obsidian-sync-mcp](https://github.com/es617/obsidian-sync-mcp) at `81398d9`, release v0.15.3 (brought in with merge commits) plus the features below (the CHANGELOG is upstream's; fork features are listed here only), each merged from its own branch with a merge commit, so each one can be rebased or dropped on its own when upstream moves. Everything not listed here is upstream's.
 
 ## Features in main
 
@@ -19,7 +19,7 @@
 | `rename_note` (links rewritten at the revision they were read) and `delete_note` turning links to the deleted note into plain text | `rename-checked-v014` (contains `rename-note-v014` and `delete-unlink-v014`) | not proposed yet |
 | Bounded session memory (`MCP_SESSION_IDLE_TIMEOUT_SECONDS`, the capped event store, closing sessions whose `initialize` was rejected) and `: keepalive` comments on idle event streams (`MCP_SSE_KEEPALIVE_SECONDS`) | none: upstream's code since v0.15.1 (#81, #84), no longer a fork feature; its limits are in the README, "MCP sessions" | upstream (#81, #84) |
 
-Authentication and write permissions are upstream's: one `MCP_AUTH_TOKEN` and the server-wide `WRITE_FOLDERS`. The read scope (`READ_FOLDERS`) is server-wide too.
+Authentication and write permissions are upstream's: one `MCP_AUTH_TOKEN` and the server-wide `WRITE_FOLDERS`. Since v0.15.3 wrong static Bearer tokens lock that route out for every static-token client of the server (5 failures, then 5 s doubling up to about 43 min, see SECURITY.md); with a 64-hex `MCP_AUTH_TOKEN` a stale 64-hex token counts too. The read scope (`READ_FOLDERS`) is server-wide too.
 
 ## Kept on branches, not in main
 
