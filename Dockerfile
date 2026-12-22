@@ -1,12 +1,15 @@
 # MCP server image — used by CI to publish to ghcr.io
 # Base pinned by digest (multi-arch index for node:22-slim); bump it deliberately.
-FROM node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 # Runtime deps only, and no dependency install scripts (none are needed at runtime).
 RUN npm ci --omit=dev --ignore-scripts
+
+# npm is not used at runtime; its bundled packages carry the image's scanner findings (cross-spawn CVE-2026-137199, tar).
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 COPY dist/ dist/
 
